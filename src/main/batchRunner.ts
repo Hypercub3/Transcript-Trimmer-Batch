@@ -1,0 +1,1777 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  BatchFileItem,
+  BatchJobConfig,
+  BatchRunnerSnapshot,
+  EditorSavePatch,
+  ManualOverride,
+  MediaInfo,
+  PersistedItemWorkState,
+  PreviousBatchSessionData,
+  ProjectFileData,
+  SUPPORTED_MEDIA_EXTENSIONS,
+  TimeInterval,
+  TranscribeOptions,
+  TranscriptData,
+  VadAnalysisData,
+  VadConfig,
+  WaveformData,
+} from '../shared/types';
+import {
+  buildFillerWordOverrides,
+  computeEffectiveKeptIntervals,
+  computeRetimedWords,
+  computeTrimmedDuration,
+  formatDurationHuman,
+  generateRetimedJson,
+  generateRetimedSrt,
+  generateRetimedTxt,
+  generateRetimedVtt,
+  resolveBatchOutputPath,
+} from '../shared/timelineEngine';
+import {
+  computeWaveformPeaks,
+  decodeToPcm16kMono,
+  ensurePlaybackFile,
+  exportTrimmedAudio,
+  probeMedia,
+} from './ffmpeg';
+import { transcribeWithOpenRouter } from './openrouter';
+import { loadProjectFile, saveProjectFile } from './projectFile';
+import { resolveSileroModelPath, VadWorkerPool } from './vadPool';
+
+interface DiscoveredFile {
+  filePath: string;
+  relativeDir: string;
+  isProject: boolean;
+}
+
+interface ItemWorkState {
+  sourceFilePath: string;
+  vad: VadAnalysisData | null;
+  waveform: WaveformData | null;
+  transcript: TranscriptData | null;
+  manualOverrides: ManualOverride[];
+  wordEdits: Record<string, string>;
+  fillerWords: string[] | null;
+  transcribeOptions: TranscribeOptions | null;
+  durationSec: number;
+  hasCustomVad: boolean;
+  customVadConfig: VadConfig | null;
+  projectPath: string | null;
+}
+
+export interface LoadedEditorData {
+  itemId: string;
+  sourceFilePath: string;
+  media: MediaInfo;
+  playbackFilePath: string;
+  waveform: WaveformData;
+  vad: VadAnalysisData;
+  transcript: TranscriptData | null;
+  manualOverrides: ManualOverride[];
+  wordEdits: Record<string, string>;
+  fillerWords: string[] | null;
+  transcribeOptions: TranscribeOptions | null;
+  hasCustomVad: boolean;
+  customVadConfig: VadConfig | null;
+  projectPath: string | null;
+}
+
+function isAbortError(err: unknown): boolean {
+  return err instanceof Error && err.name === 'AbortError';
+}
+
+function isSupportedInputFile(filePath: string): { supported: boolean; isProject: boolean } {
+  const ext = path.extname(filePath).toLowerCase();
+  if (ext === '.ttrim') return { supported: true, isProject: true };
+  if (SUPPORTED_MEDIA_EXTENSIONS.has(ext)) return { supported: true, isProject: false };
+  return { supported: false, isProject: false };
+}
+
+function applyWordEdits(
+  transcript: TranscriptData | null,
+  wordEdits: Record<string, string>
+): TranscriptData | null {
+  if (!transcript) return null;
+  if (Object.keys(wordEdits).length === 0) return transcript;
+  return {
+    ...transcript,
+    words: transcript.words.map((w) =>
+      wordEdits[w.id] !== undefined ? { ...w, editedText: wordEdits[w.id] } : w
+    ),
+  };
+}
+
+function extractWordEdits(transcript: TranscriptData | null): Record<string, string> {
+  const edits: Record<string, string> = {};
+  for (const w of transcript?.words ?? []) {
+    if (w.editedText !== undefined) {
+      edits[w.id] = w.editedText;
+    }
+  }
+  return edits;
+}
+
+function collectFilesRecursive(
+  rootDir: string,
+  currentDir: string,
+  out: DiscoveredFile[]
+): void {
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(currentDir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+
+  entries.sort((a, b) => a.name.localeCompare(b.name));
+
+  for (const entry of entries) {
+    const full = path.join(currentDir, entry.name);
+    if (entry.isDirectory()) {
+      collectFilesRecursive(rootDir, full, out);
+    } else if (entry.isFile()) {
+      const check = isSupportedInputFile(full);
+      if (check.supported) {
+        const rel = path.relative(rootDir, currentDir);
+        out.push({
+          filePath: full,
+          relativeDir: rel === '.' ? '' : rel,
+          isProject: check.isProject,
+        });
+      }
+    }
+  }
+}
+
+export async function scanInputPaths(
+  inputPaths: string[],
+  existingPaths = new Set<string>()
+): Promise<BatchFileItem[]> {
+  const discovered: DiscoveredFile[] = [];
+  const seen = new Set<string>([...existingPaths].map((p) => p.toLowerCase()));
+
+  for (const rawPath of inputPaths) {
+    if (!rawPath) continue;
+    const resolved = path.resolve(rawPath);
+    if (!fs.existsSync(resolved)) continue;
+    const stat = fs.statSync(resolved);
+
+    if (stat.isDirectory()) {
+      const folderFiles: DiscoveredFile[] = [];
+      collectFilesRecursive(resolved, resolved, folderFiles);
+      for (const f of folderFiles) {
+        const key = f.filePath.toLowerCase();
+        if (!seen.has(key)) {
+          seen.add(key);
+          discovered.push(f);
+        }
+      }
+    } else if (stat.isFile()) {
+      const check = isSupportedInputFile(resolved);
+      const key = resolved.toLowerCase();
+      if (check.supported && !seen.has(key)) {
+        seen.add(key);
+        discovered.push({
+          filePath: resolved,
+          relativeDir: '',
+          isProject: check.isProject,
+        });
+      }
+    }
+  }
+
+  const results: BatchFileItem[] = new Array(discovered.length);
+  let cursor = 0;
+
+  const probeWorker = async () => {
+    while (cursor < discovered.length) {
+      const idx = cursor++;
+      const d = discovered[idx];
+      const ext = path.extname(d.filePath).slice(1).toUpperCase();
+      const fileName = path.basename(d.filePath);
+      let durationSec = 0;
+      let fileSizeBytes = 0;
+      let stage = d.isProject ? 'Queued (.ttrim project)' : 'Queued';
+      let log = d.isProject
+        ? 'Loaded .ttrim project metadata. Double-click to inspect or edit.'
+        : 'Ready in queue. Double-click to open in editor.';
+      let hasCustomVad = false;
+      let customVadConfig: VadConfig | null = null;
+      let manualOverrideCount = 0;
+      let wordEditCount = 0;
+      let hasTranscript = false;
+      let cachedVad = false;
+
+      try {
+        const stat = await fs.promises.stat(d.filePath);
+        fileSizeBytes = stat.size;
+        if (d.isProject) {
+          const proj = await loadProjectFile(d.filePath);
+          durationSec =
+            proj.vadAnalysis?.totalDuration ??
+            proj.waveform?.duration ??
+            (fs.existsSync(proj.sourceFilePath)
+              ? (await probeMedia(proj.sourceFilePath)).duration
+              : 0);
+          hasCustomVad = true;
+          customVadConfig = { ...proj.vadConfig };
+          manualOverrideCount = proj.manualOverrides?.length ?? 0;
+          wordEditCount = Object.keys(extractWordEdits(proj.transcript)).length;
+          hasTranscript = Boolean(proj.transcript && proj.transcript.words.length > 0);
+          cachedVad = Boolean(proj.vadAnalysis);
+          log = `Project source: ${proj.sourceFileName} (${manualOverrideCount} manual overrides, ${hasTranscript ? `${proj.transcript!.words.length} words` : 'no transcript'}).`;
+        } else {
+          const info = await probeMedia(d.filePath);
+          durationSec = info.duration;
+          log = `Probed ${info.codec.toUpperCase()} · ${info.sampleRate} Hz · ${info.channels}ch${info.hasVideo ? ' (video track ignored)' : ''}.`;
+        }
+      } catch (err) {
+        stage = 'Probe warning';
+        log = `Metadata probe warning: ${err instanceof Error ? err.message : String(err)}`;
+      }
+
+      results[idx] = {
+        id: `item-${crypto.randomBytes(6).toString('hex')}`,
+        filePath: d.filePath,
+        fileName,
+        relativeDir: d.relativeDir,
+        ext,
+        isProject: d.isProject,
+        durationSec,
+        fileSizeBytes,
+        selected: true,
+        status: 'queued',
+        stage,
+        percent: 0,
+        trimmedDurationSec: null,
+        keptSegmentCount: null,
+        fillersCutCount: 0,
+        outputs: [],
+        timelinePreview: null,
+        log,
+        error: null,
+        cachedVad,
+        cachedTranscript: hasTranscript,
+        hasCustomVad,
+        customVadConfig,
+        manualOverrideCount,
+        wordEditCount,
+        hasTranscript,
+        edited: false,
+        projectPath: d.isProject ? d.filePath : null,
+      };
+    }
+  };
+
+  await Promise.all(
+    Array.from({ length: Math.min(4, Math.max(1, discovered.length)) }, () => probeWorker())
+  );
+
+  return results;
+}
+
+export interface BatchRunnerOptions {
+  appPath?: string;
+  getApiKey: () => string | null;
+  onUpdate?: (snapshot: BatchRunnerSnapshot) => void;
+  onLog?: (line: string) => void;
+}
+
+export class BatchRunner {
+  private items: BatchFileItem[] = [];
+  private workStates = new Map<string, ItemWorkState>();
+  private running = false;
+  private paused = false;
+  private activeWorkers = 0;
+  private abortController: AbortController | null = null;
+  private pauseWaiters: Array<() => void> = [];
+  private vadPool: VadWorkerPool | null = null;
+  private readonly opts: BatchRunnerOptions;
+
+  constructor(opts: BatchRunnerOptions) {
+    this.opts = opts;
+  }
+
+  getSnapshot(): BatchRunnerSnapshot {
+    return {
+      running: this.running,
+      paused: this.paused,
+      activeWorkers: this.activeWorkers,
+      items: this.items.map((item) => ({
+        ...item,
+        outputs: [...item.outputs],
+        customVadConfig: item.customVadConfig ? { ...item.customVadConfig } : null,
+      })),
+    };
+  }
+
+  /**
+   * Export the full batch queue + cached VAD/waveform/transcript/editor overrides for session persistence.
+   */
+  exportSessionData(config: BatchJobConfig): PreviousBatchSessionData {
+    const workStates: Record<string, PersistedItemWorkState> = {};
+    for (const [id, st] of this.workStates.entries()) {
+      workStates[id] = {
+        ...st,
+        manualOverrides: [...st.manualOverrides],
+        wordEdits: { ...st.wordEdits },
+        fillerWords: st.fillerWords ? [...st.fillerWords] : null,
+        transcribeOptions: st.transcribeOptions ? { ...st.transcribeOptions } : null,
+        customVadConfig: st.customVadConfig ? { ...st.customVadConfig } : null,
+      };
+    }
+
+    const items = this.items.map((item) => ({
+      ...item,
+      // Never persist transient "running" state across restarts
+      status: item.status === 'running' ? ('queued' as const) : item.status,
+      stage: item.status === 'running' ? 'Interrupted · ready to resume' : item.stage,
+      outputs: [...item.outputs],
+      customVadConfig: item.customVadConfig ? { ...item.customVadConfig } : null,
+    }));
+
+    return {
+      version: 1,
+      savedAt: new Date().toISOString(),
+      config: {
+        ...config,
+        vadConfig: { ...config.vadConfig },
+        transcribeOptions: { ...config.transcribeOptions },
+        exportTranscripts: { ...config.exportTranscripts },
+        fillerWords: [...config.fillerWords],
+      },
+      items,
+      workStates,
+    };
+  }
+
+  /**
+   * Restore a previously saved batch session (queue items + all cached VAD, transcripts, and edits).
+   */
+  restoreSessionData(data: PreviousBatchSessionData): {
+    snapshot: BatchRunnerSnapshot;
+    missingCount: number;
+  } {
+    if (this.running) {
+      return { snapshot: this.getSnapshot(), missingCount: 0 };
+    }
+
+    this.workStates.clear();
+    let missingCount = 0;
+
+    const restoredItems: BatchFileItem[] = [];
+    for (const rawItem of data.items) {
+      const exists = Boolean(rawItem.filePath && fs.existsSync(rawItem.filePath));
+      if (!exists) missingCount++;
+
+      const item: BatchFileItem = {
+        ...rawItem,
+        outputs: Array.isArray(rawItem.outputs) ? [...rawItem.outputs] : [],
+        customVadConfig: rawItem.customVadConfig ? { ...rawItem.customVadConfig } : null,
+        status: !exists
+          ? 'failed'
+          : rawItem.status === 'running'
+            ? 'queued'
+            : rawItem.status,
+        stage: !exists
+          ? 'Source file missing'
+          : rawItem.status === 'running'
+            ? 'Restored · ready'
+            : rawItem.stage,
+        error: !exists ? `File not found: ${rawItem.filePath}` : rawItem.error,
+        selected: exists ? rawItem.selected : false,
+      };
+
+      restoredItems.push(item);
+
+      const savedState = data.workStates?.[rawItem.id];
+      if (savedState) {
+        this.workStates.set(rawItem.id, {
+          ...savedState,
+          manualOverrides: Array.isArray(savedState.manualOverrides)
+            ? [...savedState.manualOverrides]
+            : [],
+          wordEdits: savedState.wordEdits ? { ...savedState.wordEdits } : {},
+          fillerWords: savedState.fillerWords ? [...savedState.fillerWords] : null,
+          transcribeOptions: savedState.transcribeOptions
+            ? { ...savedState.transcribeOptions }
+            : null,
+          customVadConfig: savedState.customVadConfig ? { ...savedState.customVadConfig } : null,
+        });
+      }
+    }
+
+    this.items = restoredItems;
+    this.emit();
+    return { snapshot: this.getSnapshot(), missingCount };
+  }
+
+  private emit(): void {
+    this.opts.onUpdate?.(this.getSnapshot());
+  }
+
+  setItems(items: BatchFileItem[]): void {
+    if (this.running) return;
+    this.items = items;
+    const validIds = new Set(items.map((i) => i.id));
+    for (const key of this.workStates.keys()) {
+      if (!validIds.has(key)) this.workStates.delete(key);
+    }
+    this.emit();
+  }
+
+  addItems(newItems: BatchFileItem[]): BatchFileItem[] {
+    const existing = new Set(this.items.map((i) => i.filePath.toLowerCase()));
+    const added: BatchFileItem[] = [];
+    for (const item of newItems) {
+      if (!existing.has(item.filePath.toLowerCase())) {
+        existing.add(item.filePath.toLowerCase());
+        this.items.push(item);
+        added.push(item);
+      }
+    }
+    this.emit();
+    return added;
+  }
+
+  removeItem(id: string): void {
+    const target = this.items.find((i) => i.id === id);
+    if (!target || target.status === 'running') return;
+    this.items = this.items.filter((i) => i.id !== id);
+    this.workStates.delete(id);
+    this.emit();
+  }
+
+  setItemSelected(id: string, selected: boolean): void {
+    const item = this.items.find((i) => i.id === id);
+    if (!item || item.status === 'running') return;
+    item.selected = selected;
+    this.emit();
+  }
+
+  setAllSelected(selected: boolean): void {
+    for (const item of this.items) {
+      if (item.status !== 'running') item.selected = selected;
+    }
+    this.emit();
+  }
+
+  clearCompleted(): void {
+    const removedIds = new Set(
+      this.items
+        .filter((i) => i.status === 'done' || i.status === 'skipped' || i.status === 'warning')
+        .map((i) => i.id)
+    );
+    this.items = this.items.filter((i) => !removedIds.has(i.id));
+    for (const id of removedIds) this.workStates.delete(id);
+    this.emit();
+  }
+
+  clearAll(): void {
+    if (this.running) return;
+    this.items = [];
+    this.workStates.clear();
+    this.emit();
+  }
+
+  removeSelected(): void {
+    if (this.running) return;
+    const removedIds = new Set(
+      this.items.filter((i) => i.selected && i.status !== 'running').map((i) => i.id)
+    );
+    if (removedIds.size === 0) return;
+    this.items = this.items.filter((i) => !removedIds.has(i.id));
+    for (const id of removedIds) this.workStates.delete(id);
+    this.emit();
+  }
+
+  resetFailedToQueued(): number {
+    let count = 0;
+    for (const item of this.items) {
+      if (item.status === 'failed' || item.status === 'cancelled') {
+        item.status = 'queued';
+        item.error = null;
+        item.stage = item.cachedVad ? 'Queued (VAD cached)' : 'Queued for retry';
+        item.percent = item.cachedVad ? 30 : 0;
+        count++;
+      }
+    }
+    this.emit();
+    return count;
+  }
+
+  resetAllToQueued(): void {
+    if (this.running) return;
+    for (const item of this.items) {
+      item.status = 'queued';
+      item.error = null;
+      item.stage = item.edited
+        ? 'Edited · ready to export'
+        : item.isProject
+          ? 'Queued (.ttrim project)'
+          : 'Queued';
+      item.percent = 0;
+      item.outputs = [];
+    }
+    this.emit();
+  }
+
+  /**
+   * Open a queue item in the full interactive single-file editor, reusing any cached
+   * Silero VAD, waveform, transcript, manual overrides, and custom VAD settings.
+   */
+  async loadItemForEditor(
+    itemId: string,
+    onProgress?: (percent: number, message: string) => void
+  ): Promise<LoadedEditorData> {
+    const item = this.items.find((i) => i.id === itemId);
+    if (!item) {
+      throw new Error('Queue item no longer exists.');
+    }
+
+    let state = this.workStates.get(itemId);
+
+    // Hydrate from .ttrim project on first open if applicable
+    if (item.isProject && !state) {
+      onProgress?.(10, 'Loading .ttrim project...');
+      const proj = await loadProjectFile(item.filePath);
+      if (!fs.existsSync(proj.sourceFilePath)) {
+        throw new Error(`Project source media not found: ${proj.sourceFilePath}`);
+      }
+      const wordEdits = extractWordEdits(proj.transcript);
+      state = {
+        sourceFilePath: proj.sourceFilePath,
+        vad: proj.vadAnalysis,
+        waveform: proj.waveform,
+        transcript: proj.transcript,
+        manualOverrides: proj.manualOverrides ?? [],
+        wordEdits,
+        fillerWords: proj.fillerWords ?? null,
+        transcribeOptions: proj.transcribeOptions ?? null,
+        durationSec: proj.vadAnalysis?.totalDuration ?? proj.waveform?.duration ?? item.durationSec,
+        hasCustomVad: true,
+        customVadConfig: { ...proj.vadConfig },
+        projectPath: item.filePath,
+      };
+      this.workStates.set(itemId, state);
+    }
+
+    const sourceFilePath = state?.sourceFilePath ?? item.filePath;
+    if (!fs.existsSync(sourceFilePath)) {
+      throw new Error(`Source file not found: ${sourceFilePath}`);
+    }
+
+    onProgress?.(14, 'Inspecting media file...');
+    const media = await probeMedia(sourceFilePath);
+    item.durationSec = media.duration;
+
+    onProgress?.(22, media.hasVideo ? 'Extracting audio track for playback...' : 'Preparing audio stream...');
+    const playbackFilePath = await ensurePlaybackFile(
+      sourceFilePath,
+      media.hasVideo,
+      media.duration
+    );
+
+    let vad = state?.vad ?? null;
+    let waveform = state?.waveform ?? null;
+
+    if (!vad || !waveform) {
+      onProgress?.(30, 'Decoding 16 kHz audio for Silero VAD & waveform...');
+      const pcm = await decodeToPcm16kMono(sourceFilePath);
+
+      if (!waveform) {
+        onProgress?.(44, 'Building high-resolution waveform peaks...');
+        waveform = computeWaveformPeaks(pcm, 16000, media.duration);
+      }
+
+      if (!vad) {
+        onProgress?.(50, 'Running Silero neural voice activity detection...');
+        const pool = this.getVadPool(2);
+        vad = await pool.run(pcm, 16000, media.duration, (vadPct) => {
+          onProgress?.(
+            50 + Math.round(vadPct * 0.48),
+            `Analyzing speech probability (${vadPct}%)...`
+          );
+        });
+      }
+    }
+
+    state = {
+      sourceFilePath,
+      vad,
+      waveform,
+      transcript: state?.transcript ?? null,
+      manualOverrides: state?.manualOverrides ?? [],
+      wordEdits: state?.wordEdits ?? {},
+      fillerWords: state?.fillerWords ?? null,
+      transcribeOptions: state?.transcribeOptions ?? null,
+      durationSec: media.duration,
+      hasCustomVad: state?.hasCustomVad ?? item.hasCustomVad,
+      customVadConfig: state?.customVadConfig ?? item.customVadConfig,
+      projectPath: state?.projectPath ?? item.projectPath,
+    };
+    this.workStates.set(itemId, state);
+
+    item.cachedVad = true;
+    item.cachedTranscript = Boolean(state.transcript && state.transcript.words.length > 0);
+    item.hasTranscript = item.cachedTranscript;
+    this.emit();
+
+    onProgress?.(100, 'Editor ready.');
+
+    return {
+      itemId,
+      sourceFilePath,
+      media,
+      playbackFilePath,
+      waveform,
+      vad,
+      transcript: state.transcript,
+      manualOverrides: state.manualOverrides,
+      wordEdits: state.wordEdits,
+      fillerWords: state.fillerWords,
+      transcribeOptions: state.transcribeOptions,
+      hasCustomVad: state.hasCustomVad,
+      customVadConfig: state.customVadConfig,
+      projectPath: state.projectPath,
+    };
+  }
+
+  /**
+   * Persist edits from the interactive editor back onto the queue item & checkpoint.
+   * Marks edited files as queued ("Edited · ready to export") so Run Batch exports them.
+   */
+  saveEditorState(patch: EditorSavePatch): BatchRunnerSnapshot {
+    const item = this.items.find((i) => i.id === patch.itemId);
+    if (!item) return this.getSnapshot();
+
+    const prev = this.workStates.get(patch.itemId);
+    const nextState: ItemWorkState = {
+      sourceFilePath: prev?.sourceFilePath ?? item.filePath,
+      vad: patch.vad !== undefined ? patch.vad : prev?.vad ?? null,
+      waveform: patch.waveform !== undefined ? patch.waveform : prev?.waveform ?? null,
+      transcript: patch.transcript !== undefined ? patch.transcript : prev?.transcript ?? null,
+      manualOverrides: [...patch.manualOverrides],
+      wordEdits: { ...patch.wordEdits },
+      fillerWords: [...patch.fillerWords],
+      transcribeOptions: patch.transcribeOptions ?? prev?.transcribeOptions ?? null,
+      durationSec: prev?.durationSec || item.durationSec,
+      hasCustomVad: patch.hasCustomVad,
+      customVadConfig: patch.hasCustomVad && patch.customVadConfig ? { ...patch.customVadConfig } : null,
+      projectPath: patch.projectPath,
+    };
+    this.workStates.set(patch.itemId, nextState);
+
+    const effectiveTranscript = applyWordEdits(nextState.transcript, nextState.wordEdits);
+    const totalDuration = nextState.durationSec || item.durationSec;
+
+    if (totalDuration > 0 && nextState.vad) {
+      const effectiveVad = {
+        ...patch.effectiveVadConfig,
+        useTranscriptWordGaps: Boolean(
+          patch.effectiveVadConfig.useTranscriptWordGaps &&
+            effectiveTranscript &&
+            effectiveTranscript.words.length > 0
+        ),
+      };
+      const kept = computeEffectiveKeptIntervals(
+        totalDuration,
+        nextState.vad,
+        effectiveVad,
+        nextState.manualOverrides,
+        effectiveTranscript?.words ?? []
+      );
+      const fillerIntervals = nextState.manualOverrides
+        .filter((o) => o.action === 'cut' && o.reason === 'filler')
+        .map((o) => ({ start: o.start, end: o.end }));
+
+      item.keptSegmentCount = kept.length;
+      item.trimmedDurationSec = computeTrimmedDuration(
+        kept,
+        Math.max(0, effectiveVad.crossfadeMs) / 1000
+      );
+      item.fillersCutCount = fillerIntervals.length;
+      item.timelinePreview = {
+        duration: totalDuration,
+        keptIntervals: kept,
+        fillerIntervals,
+      };
+    }
+
+    item.cachedVad = Boolean(nextState.vad);
+    item.cachedTranscript = Boolean(nextState.transcript && nextState.transcript.words.length > 0);
+    item.hasTranscript = item.cachedTranscript;
+    item.hasCustomVad = nextState.hasCustomVad;
+    item.customVadConfig = nextState.customVadConfig ? { ...nextState.customVadConfig } : null;
+    item.manualOverrideCount = nextState.manualOverrides.length;
+    item.wordEditCount = Object.keys(nextState.wordEdits).length;
+    item.projectPath = nextState.projectPath;
+
+    if (patch.markEdited && item.status !== 'running') {
+      item.edited = true;
+      item.status = 'queued';
+      item.error = null;
+      item.selected = true;
+      item.percent = 0;
+      const parts: string[] = [];
+      if (item.hasCustomVad) parts.push('Custom VAD');
+      if (item.manualOverrideCount > 0) {
+        parts.push(`${item.manualOverrideCount} cut/keep edit${item.manualOverrideCount === 1 ? '' : 's'}`);
+      }
+      if (item.wordEditCount > 0) {
+        parts.push(`${item.wordEditCount} typo fix${item.wordEditCount === 1 ? '' : 'es'}`);
+      }
+      if (item.hasTranscript) parts.push('transcript cached');
+      item.stage = 'Edited · ready to export';
+      item.log = `Edited in interactive editor (${parts.length > 0 ? parts.join(', ') : 'ready'}). Run Batch will export using these changes.`;
+    }
+
+    this.emit();
+    return this.getSnapshot();
+  }
+
+  /**
+   * Re-attach a file with a custom VAD override back to inheriting the Batch sidebar default.
+   */
+  resetItemVadToBatch(itemId: string, batchVadConfig: VadConfig): BatchRunnerSnapshot {
+    const item = this.items.find((i) => i.id === itemId);
+    if (!item || item.status === 'running') return this.getSnapshot();
+
+    const state = this.workStates.get(itemId);
+    if (state) {
+      state.hasCustomVad = false;
+      state.customVadConfig = null;
+    }
+    item.hasCustomVad = false;
+    item.customVadConfig = null;
+
+    this.recomputeItemPreview(item, batchVadConfig);
+    if (item.status === 'done' || item.status === 'skipped' || item.status === 'warning') {
+      item.edited = true;
+      item.status = 'queued';
+      item.stage = 'Edited · inherits Batch VAD';
+      item.percent = 0;
+    }
+
+    this.emit();
+    return this.getSnapshot();
+  }
+
+  /**
+   * Recompute cached timeline previews for all files currently inheriting the Batch VAD default.
+   */
+  recomputeInheritedPreviews(batchVadConfig: VadConfig): BatchRunnerSnapshot {
+    for (const item of this.items) {
+      if (!item.hasCustomVad) {
+        this.recomputeItemPreview(item, batchVadConfig);
+      }
+    }
+    this.emit();
+    return this.getSnapshot();
+  }
+
+  private recomputeItemPreview(item: BatchFileItem, batchVadConfig: VadConfig): void {
+    const state = this.workStates.get(item.id);
+    if (!state?.vad || item.durationSec <= 0) return;
+
+    const effectiveTranscript = applyWordEdits(state.transcript, state.wordEdits);
+    const activeVad = state.hasCustomVad && state.customVadConfig ? state.customVadConfig : batchVadConfig;
+    const effectiveVad = {
+      ...activeVad,
+      useTranscriptWordGaps: Boolean(
+        activeVad.useTranscriptWordGaps &&
+          effectiveTranscript &&
+          effectiveTranscript.words.length > 0
+      ),
+    };
+    const kept = computeEffectiveKeptIntervals(
+      item.durationSec,
+      state.vad,
+      effectiveVad,
+      state.manualOverrides,
+      effectiveTranscript?.words ?? []
+    );
+    const fillerIntervals = state.manualOverrides
+      .filter((o) => o.action === 'cut' && o.reason === 'filler')
+      .map((o) => ({ start: o.start, end: o.end }));
+
+    item.keptSegmentCount = kept.length;
+    item.trimmedDurationSec = computeTrimmedDuration(
+      kept,
+      Math.max(0, effectiveVad.crossfadeMs) / 1000
+    );
+    item.timelinePreview = {
+      duration: item.durationSec,
+      keptIntervals: kept,
+      fillerIntervals,
+    };
+  }
+
+  pause(): void {
+    if (!this.running || this.paused) return;
+    this.paused = true;
+    this.emit();
+  }
+
+  resume(): void {
+    if (!this.running || !this.paused) return;
+    this.paused = false;
+    const waiters = this.pauseWaiters.splice(0, this.pauseWaiters.length);
+    for (const w of waiters) w();
+    this.emit();
+  }
+
+  cancel(): void {
+    if (!this.running) return;
+    this.paused = false;
+    const waiters = this.pauseWaiters.splice(0, this.pauseWaiters.length);
+    for (const w of waiters) w();
+    this.abortController?.abort();
+    this.emit();
+  }
+
+  private async waitIfPaused(signal: AbortSignal): Promise<void> {
+    if (!this.paused) return;
+    await new Promise<void>((resolve) => {
+      if (!this.paused || signal.aborted) {
+        resolve();
+        return;
+      }
+      const done = () => {
+        signal.removeEventListener('abort', done);
+        resolve();
+      };
+      signal.addEventListener('abort', done, { once: true });
+      this.pauseWaiters.push(done);
+    });
+  }
+
+  private getVadPool(maxWorkers: number): VadWorkerPool {
+    if (!this.vadPool) {
+      const modelPath = resolveSileroModelPath(this.opts.appPath);
+      this.vadPool = new VadWorkerPool(modelPath, maxWorkers);
+    } else {
+      this.vadPool.setMaxSize(maxWorkers);
+    }
+    return this.vadPool;
+  }
+
+  async destroy(): Promise<void> {
+    this.cancel();
+    if (this.vadPool) {
+      await this.vadPool.destroy();
+      this.vadPool = null;
+    }
+  }
+
+  async start(config: BatchJobConfig): Promise<BatchRunnerSnapshot> {
+    if (this.running) {
+      return this.getSnapshot();
+    }
+
+    const queue = this.items.filter(
+      (i) =>
+        i.selected &&
+        (i.status === 'queued' || i.status === 'failed' || i.status === 'cancelled')
+    );
+
+    if (queue.length === 0) {
+      return this.getSnapshot();
+    }
+
+    const needsApiKey =
+      config.transcribeEnabled &&
+      config.workflowMode !== 'export-ttrim' &&
+      queue.some((i) => !i.isProject && !i.hasTranscript);
+
+    if (needsApiKey && !this.opts.getApiKey()) {
+      throw new Error(
+        'OpenRouter transcription is enabled, but no API key is configured. Add one in Settings or set OPENROUTER_API_KEY.'
+      );
+    }
+
+    for (const item of queue) {
+      item.status = 'queued';
+      item.error = null;
+      item.stage = item.cachedVad ? 'Waiting (VAD cached)...' : 'Waiting for worker...';
+      item.percent = item.cachedVad ? 30 : 0;
+    }
+
+    this.running = true;
+    this.paused = false;
+    this.activeWorkers = 0;
+    this.abortController = new AbortController();
+    const signal = this.abortController.signal;
+    this.emit();
+
+    const maxWorkers = Math.max(1, Math.min(4, Math.round(config.maxWorkers || 2)));
+    let nextIdx = 0;
+
+    const runWorkerLoop = async () => {
+      while (nextIdx < queue.length) {
+        await this.waitIfPaused(signal);
+        if (signal.aborted) break;
+
+        const item = queue[nextIdx++];
+        if (!item) break;
+
+        this.activeWorkers++;
+        this.emit();
+
+        try {
+          await this.processItem(item, config, maxWorkers, signal);
+        } catch (err) {
+          if (isAbortError(err) || signal.aborted) {
+            item.status = 'cancelled';
+            item.stage = 'Cancelled';
+            item.log = 'Cancelled by user.';
+          } else {
+            const msg = err instanceof Error ? err.message : String(err);
+            item.status = 'failed';
+            item.error = msg;
+            item.stage = msg.slice(0, 64);
+            item.log = `Failed: ${msg}${item.cachedVad ? ' (Silero VAD cached — retry will resume without re-running VAD.)' : ''}`;
+            this.opts.onLog?.(`[FAIL] ${item.fileName}: ${msg}`);
+          }
+        } finally {
+          this.activeWorkers = Math.max(0, this.activeWorkers - 1);
+          this.emit();
+        }
+      }
+    };
+
+    try {
+      await Promise.all(
+        Array.from({ length: Math.min(maxWorkers, queue.length) }, () => runWorkerLoop())
+      );
+    } finally {
+      this.running = false;
+      this.paused = false;
+      this.abortController = null;
+      this.emit();
+    }
+
+    return this.getSnapshot();
+  }
+
+  /**
+   * Transcribe all selected queue items that do not yet have a cached transcript,
+   * caching Silero VAD and OpenRouter transcripts without exporting audio yet.
+   */
+  async transcribeAll(config: BatchJobConfig): Promise<BatchRunnerSnapshot> {
+    if (this.running) {
+      return this.getSnapshot();
+    }
+
+    const queue = this.items.filter((i) => i.selected && !i.hasTranscript);
+    if (queue.length === 0) {
+      return this.getSnapshot();
+    }
+
+    const apiKey = this.opts.getApiKey();
+    if (!apiKey) {
+      throw new Error(
+        'No OpenRouter API key configured. Add it in Settings or set OPENROUTER_API_KEY.'
+      );
+    }
+
+    for (const item of queue) {
+      item.status = 'queued';
+      item.error = null;
+      item.stage = item.cachedVad ? 'Waiting for STT (VAD cached)...' : 'Waiting for transcription...';
+      item.percent = item.cachedVad ? 30 : 0;
+    }
+
+    this.running = true;
+    this.paused = false;
+    this.activeWorkers = 0;
+    this.abortController = new AbortController();
+    const signal = this.abortController.signal;
+    this.emit();
+
+    const maxWorkers = Math.max(1, Math.min(4, Math.round(config.maxWorkers || 2)));
+    let nextIdx = 0;
+
+    const runWorkerLoop = async () => {
+      while (nextIdx < queue.length) {
+        await this.waitIfPaused(signal);
+        if (signal.aborted) break;
+
+        const item = queue[nextIdx++];
+        if (!item) break;
+
+        this.activeWorkers++;
+        this.emit();
+
+        try {
+          await this.transcribeSingleItem(item, config, apiKey, maxWorkers, signal);
+        } catch (err) {
+          if (isAbortError(err) || signal.aborted) {
+            item.status = 'cancelled';
+            item.stage = 'Cancelled';
+            item.log = 'Transcription cancelled by user.';
+          } else {
+            const msg = err instanceof Error ? err.message : String(err);
+            item.status = 'failed';
+            item.error = msg;
+            item.stage = msg.slice(0, 64);
+            item.log = `Transcription failed: ${msg}${item.cachedVad ? ' (Silero VAD cached — retry will skip VAD.)' : ''}`;
+            this.opts.onLog?.(`[FAIL] ${item.fileName}: ${msg}`);
+          }
+        } finally {
+          this.activeWorkers = Math.max(0, this.activeWorkers - 1);
+          this.emit();
+        }
+      }
+    };
+
+    try {
+      await Promise.all(
+        Array.from({ length: Math.min(maxWorkers, queue.length) }, () => runWorkerLoop())
+      );
+    } finally {
+      this.running = false;
+      this.paused = false;
+      this.abortController = null;
+      this.emit();
+    }
+
+    return this.getSnapshot();
+  }
+
+  private async transcribeSingleItem(
+    item: BatchFileItem,
+    config: BatchJobConfig,
+    apiKey: string,
+    maxWorkers: number,
+    signal: AbortSignal
+  ): Promise<void> {
+    item.status = 'running';
+    item.error = null;
+    this.emit();
+
+    let state = this.workStates.get(item.id);
+    if (item.isProject && !state) {
+      item.stage = 'Loading .ttrim project...';
+      item.percent = 5;
+      this.emit();
+      const proj = await loadProjectFile(item.filePath);
+      if (!fs.existsSync(proj.sourceFilePath)) {
+        throw new Error(`Project source media not found: ${proj.sourceFilePath}`);
+      }
+      state = {
+        sourceFilePath: proj.sourceFilePath,
+        vad: proj.vadAnalysis,
+        waveform: proj.waveform,
+        transcript: proj.transcript,
+        manualOverrides: proj.manualOverrides ?? [],
+        wordEdits: extractWordEdits(proj.transcript),
+        fillerWords: proj.fillerWords ?? null,
+        transcribeOptions: proj.transcribeOptions ?? null,
+        durationSec: proj.vadAnalysis?.totalDuration ?? proj.waveform?.duration ?? item.durationSec,
+        hasCustomVad: true,
+        customVadConfig: { ...proj.vadConfig },
+        projectPath: item.filePath,
+      };
+      this.workStates.set(item.id, state);
+    }
+
+    const sourceFilePath = state?.sourceFilePath ?? item.filePath;
+    if (!fs.existsSync(sourceFilePath)) {
+      throw new Error(`Source file not found: ${sourceFilePath}`);
+    }
+
+    let totalDuration = state?.durationSec || item.durationSec;
+    if (!totalDuration || totalDuration <= 0) {
+      item.stage = 'Probing media...';
+      item.percent = 8;
+      this.emit();
+      const info = await probeMedia(sourceFilePath);
+      totalDuration = info.duration;
+      item.durationSec = totalDuration;
+    }
+
+    let vad = state?.vad ?? null;
+    if (!vad) {
+      item.stage = 'Decoding 16 kHz PCM...';
+      item.percent = 12;
+      this.emit();
+      const pcm = await decodeToPcm16kMono(sourceFilePath, signal);
+
+      item.stage = 'Silero VAD v5 (0%)';
+      item.percent = 18;
+      this.emit();
+      const pool = this.getVadPool(maxWorkers);
+      vad = await pool.run(
+        pcm,
+        16000,
+        totalDuration,
+        (pct) => {
+          item.stage = `Silero VAD v5 (${pct}%)`;
+          item.percent = 18 + Math.round(pct * 0.2);
+          this.emit();
+        },
+        signal
+      );
+
+      state = {
+        sourceFilePath,
+        vad,
+        waveform: state?.waveform ?? null,
+        transcript: state?.transcript ?? null,
+        manualOverrides: state?.manualOverrides ?? [],
+        wordEdits: state?.wordEdits ?? {},
+        fillerWords: state?.fillerWords ?? null,
+        transcribeOptions: state?.transcribeOptions ?? null,
+        durationSec: totalDuration,
+        hasCustomVad: state?.hasCustomVad ?? item.hasCustomVad,
+        customVadConfig: state?.customVadConfig ?? item.customVadConfig,
+        projectPath: state?.projectPath ?? item.projectPath,
+      };
+      this.workStates.set(item.id, state);
+      item.cachedVad = true;
+      this.emit();
+    }
+
+    item.stage = 'Starting OpenRouter STT...';
+    item.percent = 40;
+    this.emit();
+
+    const transcript = await transcribeWithOpenRouter(
+      sourceFilePath,
+      totalDuration,
+      vad,
+      config.transcribeOptions,
+      apiKey,
+      (prog) => {
+        item.stage = prog.message;
+        item.percent = 40 + Math.round(prog.percent * 0.56);
+        this.emit();
+      },
+      { maxRetries: config.maxRetries, signal }
+    );
+
+    let manualOverrides = [...(state?.manualOverrides ?? [])];
+    let fillersCutCount = manualOverrides.filter(
+      (o) => o.action === 'cut' && o.reason === 'filler'
+    ).length;
+
+    if (config.autoCutFillers && transcript.words.length > 0 && fillersCutCount === 0) {
+      const fillerRes = buildFillerWordOverrides(
+        transcript.words,
+        state?.fillerWords ?? config.fillerWords,
+        totalDuration
+      );
+      if (fillerRes.overrides.length > 0) {
+        manualOverrides = [...manualOverrides, ...fillerRes.overrides];
+        fillersCutCount = fillerRes.matchedWordCount;
+      }
+    }
+
+    const nextState: ItemWorkState = {
+      sourceFilePath,
+      vad,
+      waveform: state?.waveform ?? null,
+      transcript,
+      manualOverrides,
+      wordEdits: {},
+      fillerWords: state?.fillerWords ?? [...config.fillerWords],
+      transcribeOptions: { ...config.transcribeOptions },
+      durationSec: totalDuration,
+      hasCustomVad: state?.hasCustomVad ?? item.hasCustomVad,
+      customVadConfig: state?.customVadConfig ?? item.customVadConfig,
+      projectPath: state?.projectPath ?? item.projectPath,
+    };
+    this.workStates.set(item.id, nextState);
+
+    const baseVad =
+      nextState.hasCustomVad && nextState.customVadConfig
+        ? nextState.customVadConfig
+        : config.vadConfig;
+    const kept = computeEffectiveKeptIntervals(
+      totalDuration,
+      vad,
+      baseVad,
+      manualOverrides,
+      transcript.words
+    );
+    const trimmed = computeTrimmedDuration(kept, Math.max(0, baseVad.crossfadeMs) / 1000);
+
+    item.cachedVad = true;
+    item.cachedTranscript = transcript.words.length > 0;
+    item.hasTranscript = item.cachedTranscript;
+    item.manualOverrideCount = manualOverrides.length;
+    item.fillersCutCount = fillersCutCount;
+    item.keptSegmentCount = kept.length;
+    item.trimmedDurationSec = trimmed;
+    item.timelinePreview = {
+      duration: totalDuration,
+      keptIntervals: kept,
+      fillerIntervals: manualOverrides
+        .filter((o) => o.action === 'cut' && o.reason === 'filler')
+        .map((o) => ({ start: o.start, end: o.end })),
+    };
+
+    // Keep item ready for Run Batch export (and mark edited if it was exported earlier)
+    if (item.outputs.length > 0) {
+      item.edited = true;
+    }
+    item.status = 'queued';
+    item.percent = 0;
+    item.stage = `Transcribed (${transcript.words.length.toLocaleString()} words) · ready`;
+    item.log = `Transcribed ${transcript.words.length.toLocaleString()} words with ${transcript.model}${fillersCutCount ? ` (${fillersCutCount} fillers auto-cut)` : ''}. Double-click to edit transcript or click Run Batch to export.`;
+    this.opts.onLog?.(`[STT] ${item.fileName}: ${transcript.words.length} words`);
+  }
+
+  private async processItem(
+    item: BatchFileItem,
+    config: BatchJobConfig,
+    maxWorkers: number,
+    signal: AbortSignal
+  ): Promise<void> {
+    item.status = 'running';
+    item.error = null;
+    item.outputs = [];
+    this.emit();
+
+    if (config.workflowMode === 'export-ttrim' || item.isProject) {
+      await this.processProjectExportItem(item, config, signal);
+      return;
+    }
+
+    const baseName = path.basename(item.fileName, path.extname(item.fileName));
+    const sourceDir = path.dirname(item.filePath);
+    // If the user explicitly edited this file in the editor, overwrite stale outputs instead of skipping
+    const effectiveCollision =
+      item.edited && config.collisionPolicy === 'skip' ? 'overwrite' : config.collisionPolicy;
+
+    let audioTargetPath = '';
+    let ttrimTargetPath = '';
+
+    if (config.workflowMode === 'prep-ttrim') {
+      const ttrimRes = resolveBatchOutputPath({
+        outputRootDir: config.outputDir,
+        sourceDir,
+        relativeDir: item.relativeDir,
+        baseName,
+        extension: '.ttrim',
+        namingPattern: '{name}',
+        preserveSubfolders: config.preserveSubfolders,
+        collisionPolicy: effectiveCollision,
+        existsSync: fs.existsSync,
+        joinPath: path.join,
+      });
+      if (ttrimRes.skipped) {
+        item.status = 'skipped';
+        item.stage = 'Skipped (output exists)';
+        item.percent = 100;
+        item.outputs = [ttrimRes.targetPath];
+        item.log = `Skipped because ${ttrimRes.targetPath} already exists (collision policy: Skip).`;
+        this.opts.onLog?.(`[SKIP] ${item.fileName} -> already exists`);
+        return;
+      }
+      ttrimTargetPath = ttrimRes.targetPath;
+    } else {
+      const audioRes = resolveBatchOutputPath({
+        outputRootDir: config.outputDir,
+        sourceDir,
+        relativeDir: item.relativeDir,
+        baseName,
+        extension: `.${config.audioFormat}`,
+        namingPattern: config.namingPattern,
+        preserveSubfolders: config.preserveSubfolders,
+        collisionPolicy: effectiveCollision,
+        existsSync: fs.existsSync,
+        joinPath: path.join,
+      });
+      if (audioRes.skipped) {
+        item.status = 'skipped';
+        item.stage = 'Skipped (output exists)';
+        item.percent = 100;
+        item.outputs = [audioRes.targetPath];
+        item.log = `Skipped because ${audioRes.targetPath} already exists (collision policy: Skip).`;
+        this.opts.onLog?.(`[SKIP] ${item.fileName} -> already exists`);
+        return;
+      }
+      audioTargetPath = audioRes.targetPath;
+      if (config.alsoSaveTtrim) {
+        ttrimTargetPath = path.join(path.dirname(audioTargetPath), `${baseName}.ttrim`);
+      }
+    }
+
+    let state = this.workStates.get(item.id);
+    const needsWaveform = config.workflowMode === 'prep-ttrim' || config.alsoSaveTtrim;
+
+    // 1. Probe duration if not yet probed
+    let totalDuration = state?.durationSec || item.durationSec;
+    if (!totalDuration || totalDuration <= 0) {
+      item.stage = 'Probing media...';
+      item.percent = 4;
+      this.emit();
+      const info = await probeMedia(item.filePath);
+      totalDuration = info.duration;
+      item.durationSec = totalDuration;
+    }
+
+    // 2. Decode PCM + Silero VAD (skip if cached from editor or previous attempt)
+    let vad: VadAnalysisData | null = state?.vad ?? null;
+    let waveform: WaveformData | null = state?.waveform ?? null;
+
+    if (!vad || (needsWaveform && !waveform)) {
+      item.stage = 'Decoding 16 kHz PCM...';
+      item.percent = 10;
+      this.emit();
+
+      const pcm = await decodeToPcm16kMono(item.filePath, signal);
+
+      if (needsWaveform && !waveform) {
+        item.stage = 'Building waveform peaks...';
+        item.percent = 18;
+        this.emit();
+        waveform = computeWaveformPeaks(pcm, 16000, totalDuration);
+      }
+
+      if (!vad) {
+        item.stage = 'Silero VAD v5 (0%)';
+        item.percent = 20;
+        this.emit();
+        const pool = this.getVadPool(maxWorkers);
+        vad = await pool.run(
+          pcm,
+          16000,
+          totalDuration,
+          (pct) => {
+            item.stage = `Silero VAD v5 (${pct}%)`;
+            item.percent = 20 + Math.round(pct * 0.22);
+            this.emit();
+          },
+          signal
+        );
+      }
+
+      state = {
+        sourceFilePath: state?.sourceFilePath ?? item.filePath,
+        vad,
+        waveform,
+        transcript: state?.transcript ?? null,
+        manualOverrides: state?.manualOverrides ?? [],
+        wordEdits: state?.wordEdits ?? {},
+        fillerWords: state?.fillerWords ?? null,
+        transcribeOptions: state?.transcribeOptions ?? null,
+        durationSec: totalDuration,
+        hasCustomVad: state?.hasCustomVad ?? item.hasCustomVad,
+        customVadConfig: state?.customVadConfig ?? item.customVadConfig,
+        projectPath: state?.projectPath ?? item.projectPath,
+      };
+      this.workStates.set(item.id, state);
+      item.cachedVad = true;
+      this.emit();
+    }
+
+    // 3. Optional OpenRouter Transcription (skip if already transcribed in editor or cached)
+    let transcript: TranscriptData | null = state?.transcript ?? null;
+    let newlyTranscribed = false;
+    if (config.transcribeEnabled && !transcript) {
+      const apiKey = this.opts.getApiKey();
+      if (!apiKey) {
+        throw new Error('OpenRouter API key missing.');
+      }
+
+      item.stage = 'Starting OpenRouter STT...';
+      item.percent = 44;
+      this.emit();
+
+      transcript = await transcribeWithOpenRouter(
+        item.filePath,
+        totalDuration,
+        vad,
+        config.transcribeOptions,
+        apiKey,
+        (prog) => {
+          item.stage = prog.message;
+          item.percent = 44 + Math.round(prog.percent * 0.32);
+          this.emit();
+        },
+        { maxRetries: config.maxRetries, signal }
+      );
+      newlyTranscribed = true;
+
+      state = {
+        sourceFilePath: state?.sourceFilePath ?? item.filePath,
+        vad,
+        waveform,
+        transcript,
+        manualOverrides: state?.manualOverrides ?? [],
+        wordEdits: state?.wordEdits ?? {},
+        fillerWords: state?.fillerWords ?? null,
+        transcribeOptions: state?.transcribeOptions ?? { ...config.transcribeOptions },
+        durationSec: totalDuration,
+        hasCustomVad: state?.hasCustomVad ?? item.hasCustomVad,
+        customVadConfig: state?.customVadConfig ?? item.customVadConfig,
+        projectPath: state?.projectPath ?? item.projectPath,
+      };
+      this.workStates.set(item.id, state);
+      item.cachedTranscript = true;
+      item.hasTranscript = true;
+      this.emit();
+    }
+
+    const effectiveTranscript = applyWordEdits(transcript, state?.wordEdits ?? {});
+    const existingOverrides = state?.manualOverrides ?? [];
+
+    // 4. Respect per-file Custom VAD override (or inherit Batch default) + manual overrides
+    const baseVadConfig =
+      state?.hasCustomVad && state.customVadConfig ? state.customVadConfig : config.vadConfig;
+
+    let combinedOverrides = [...existingOverrides];
+    let fillersCutCount = existingOverrides.filter(
+      (o) => o.action === 'cut' && o.reason === 'filler'
+    ).length;
+
+    // Auto-cut fillers only when batch-transcribed fresh (don't clobber manual editor overrides)
+    if (
+      newlyTranscribed &&
+      config.autoCutFillers &&
+      effectiveTranscript &&
+      effectiveTranscript.words.length > 0
+    ) {
+      const fillerRes = buildFillerWordOverrides(
+        effectiveTranscript.words,
+        state?.fillerWords ?? config.fillerWords,
+        totalDuration
+      );
+      combinedOverrides = [...combinedOverrides, ...fillerRes.overrides];
+      fillersCutCount += fillerRes.matchedWordCount;
+      if (state) {
+        state.manualOverrides = combinedOverrides;
+        item.manualOverrideCount = combinedOverrides.length;
+      }
+    }
+
+    const effectiveVadConfig = {
+      ...baseVadConfig,
+      useTranscriptWordGaps: Boolean(
+        baseVadConfig.useTranscriptWordGaps &&
+          effectiveTranscript &&
+          effectiveTranscript.words.length > 0
+      ),
+    };
+
+    const keptIntervals = computeEffectiveKeptIntervals(
+      totalDuration,
+      vad,
+      effectiveVadConfig,
+      combinedOverrides,
+      effectiveTranscript?.words ?? []
+    );
+
+    const crossfadeSec = Math.max(0, effectiveVadConfig.crossfadeMs) / 1000;
+    const trimmedDuration = computeTrimmedDuration(keptIntervals, crossfadeSec);
+
+    item.fillersCutCount = fillersCutCount;
+    item.keptSegmentCount = keptIntervals.length;
+    item.trimmedDurationSec = trimmedDuration;
+    item.timelinePreview = {
+      duration: totalDuration,
+      keptIntervals,
+      fillerIntervals: combinedOverrides
+        .filter((o) => o.action === 'cut' && o.reason === 'filler')
+        .map((o) => ({ start: o.start, end: o.end })),
+    };
+
+    const buildProjectData = (): ProjectFileData => ({
+      version: 1,
+      savedAt: new Date().toISOString(),
+      sourceFilePath: item.filePath,
+      sourceFileName: item.fileName,
+      vadConfig: effectiveVadConfig,
+      manualOverrides: combinedOverrides,
+      vadAnalysis: vad,
+      waveform,
+      transcript: effectiveTranscript,
+      fillerWords: [...(state?.fillerWords ?? config.fillerWords)],
+      transcribeOptions: { ...(state?.transcribeOptions ?? config.transcribeOptions) },
+    });
+
+    if (config.workflowMode === 'prep-ttrim') {
+      item.stage = 'Saving .ttrim project...';
+      item.percent = 92;
+      this.emit();
+      await saveProjectFile(ttrimTargetPath, buildProjectData());
+      item.outputs = [ttrimTargetPath];
+      item.projectPath = ttrimTargetPath;
+      item.edited = false;
+      item.status = keptIntervals.length === 0 ? 'warning' : 'done';
+      item.stage = keptIntervals.length === 0 ? 'Saved .ttrim (0s speech)' : 'Saved .ttrim project';
+      item.percent = 100;
+      item.log = `Saved ${path.basename(ttrimTargetPath)} (${keptIntervals.length} VAD clips${effectiveTranscript ? `, ${effectiveTranscript.words.length} words` : ''}${fillersCutCount ? `, ${fillersCutCount} fillers flagged` : ''}).`;
+      this.opts.onLog?.(`[DONE] ${item.fileName} -> ${ttrimTargetPath}`);
+      return;
+    }
+
+    if (keptIntervals.length === 0) {
+      const maxProb = vad ? Math.max(0, ...vad.probabilities) : 0;
+      item.status = 'warning';
+      item.edited = false;
+      item.stage = 'Skipped · 0s speech';
+      item.percent = 100;
+      item.trimmedDurationSec = 0;
+      item.log = `Silero VAD detected 0 speech segments above startThreshold ${effectiveVadConfig.startThreshold.toFixed(2)} (peak probability ${maxProb.toFixed(2)}). Double-click to inspect or adjust thresholds.`;
+      this.opts.onLog?.(`[WARN] ${item.fileName}: 0s speech detected, skipped export.`);
+      return;
+    }
+
+    // 5. Export trimmed audio via FFmpeg
+    item.stage = `Encoding ${config.audioFormat.toUpperCase()}...`;
+    item.percent = 78;
+    this.emit();
+
+    const finalDuration = await exportTrimmedAudio(
+      item.filePath,
+      keptIntervals,
+      {
+        outputPath: audioTargetPath,
+        format: config.audioFormat,
+        bitrateKbps: config.bitrateKbps,
+        crossfadeMs: effectiveVadConfig.crossfadeMs,
+        normalizeLoudness: config.normalizeLoudness,
+        targetLufs: config.targetLufs,
+        exportTranscripts: config.exportTranscripts,
+      },
+      (prog) => {
+        item.stage = prog.message;
+        item.percent = 78 + Math.round(prog.percent * 0.18);
+        this.emit();
+      },
+      signal
+    );
+
+    const writtenOutputs: string[] = [audioTargetPath];
+
+    // 6. Write re-timed transcript exports if we have a transcript
+    if (effectiveTranscript && effectiveTranscript.words.length > 0) {
+      const txPaths = await writeTranscriptOutputs(
+        audioTargetPath,
+        effectiveTranscript,
+        keptIntervals,
+        crossfadeSec,
+        config.exportTranscripts
+      );
+      writtenOutputs.push(...txPaths);
+    }
+
+    // 7. Optionally save companion .ttrim project
+    if (config.alsoSaveTtrim && ttrimTargetPath) {
+      item.stage = 'Saving .ttrim project...';
+      item.percent = 98;
+      this.emit();
+      await saveProjectFile(ttrimTargetPath, buildProjectData());
+      item.projectPath = ttrimTargetPath;
+      writtenOutputs.push(ttrimTargetPath);
+    }
+
+    const savedSec = Math.max(0, totalDuration - finalDuration);
+    const savedPct = totalDuration > 0 ? Math.round((savedSec / totalDuration) * 100) : 0;
+
+    item.outputs = writtenOutputs;
+    item.trimmedDurationSec = finalDuration;
+    item.edited = false;
+    item.status = 'done';
+    item.stage = 'Export complete';
+    item.percent = 100;
+    item.log = `Kept ${keptIntervals.length} clips (${formatDurationHuman(totalDuration)} -> ${formatDurationHuman(finalDuration)}, -${savedPct}%${item.hasCustomVad ? ', Custom VAD' : ''}${combinedOverrides.length ? `, ${combinedOverrides.length} overrides` : ''}). Wrote ${writtenOutputs.length} file${writtenOutputs.length === 1 ? '' : 's'}.`;
+    this.opts.onLog?.(`[DONE] ${item.fileName} -> ${audioTargetPath} (-${savedPct}%)`);
+  }
+
+  private async processProjectExportItem(
+    item: BatchFileItem,
+    config: BatchJobConfig,
+    signal: AbortSignal
+  ): Promise<void> {
+    if (!item.isProject) {
+      item.status = 'warning';
+      item.stage = 'Skipped (not a .ttrim file)';
+      item.percent = 100;
+      item.log = 'Export .ttrim mode only processes .ttrim project files. Switch workflow mode to Trim & Export for raw audio/video.';
+      return;
+    }
+
+    item.stage = 'Loading .ttrim project...';
+    item.percent = 10;
+    this.emit();
+
+    const state = this.workStates.get(item.id);
+    const project = state ? null : await loadProjectFile(item.filePath);
+    const sourceFilePath = state?.sourceFilePath ?? project!.sourceFilePath;
+
+    if (!fs.existsSync(sourceFilePath)) {
+      throw new Error(`Project source media not found: ${sourceFilePath}`);
+    }
+
+    const vad = state?.vad ?? project!.vadAnalysis;
+    const activeVadConfig =
+      state?.hasCustomVad && state.customVadConfig
+        ? state.customVadConfig
+        : state && !state.hasCustomVad
+          ? config.vadConfig
+          : project!.vadConfig;
+    const manualOverrides = state?.manualOverrides ?? project!.manualOverrides ?? [];
+    const effectiveTranscript = state
+      ? applyWordEdits(state.transcript, state.wordEdits)
+      : project!.transcript;
+
+    const totalDuration =
+      vad?.totalDuration ??
+      state?.waveform?.duration ??
+      project?.waveform?.duration ??
+      (await probeMedia(sourceFilePath)).duration;
+    item.durationSec = totalDuration;
+
+    const effectiveCollision =
+      item.edited && config.collisionPolicy === 'skip' ? 'overwrite' : config.collisionPolicy;
+    const baseName = path.basename(item.fileName, path.extname(item.fileName));
+    const audioRes = resolveBatchOutputPath({
+      outputRootDir: config.outputDir,
+      sourceDir: path.dirname(item.filePath),
+      relativeDir: item.relativeDir,
+      baseName,
+      extension: `.${config.audioFormat}`,
+      namingPattern: config.namingPattern,
+      preserveSubfolders: config.preserveSubfolders,
+      collisionPolicy: effectiveCollision,
+      existsSync: fs.existsSync,
+      joinPath: path.join,
+    });
+
+    if (audioRes.skipped) {
+      item.status = 'skipped';
+      item.stage = 'Skipped (output exists)';
+      item.percent = 100;
+      item.outputs = [audioRes.targetPath];
+      item.log = `Skipped because ${audioRes.targetPath} already exists.`;
+      return;
+    }
+
+    const keptIntervals = computeEffectiveKeptIntervals(
+      totalDuration,
+      vad,
+      activeVadConfig,
+      manualOverrides,
+      effectiveTranscript?.words ?? []
+    );
+
+    const fillerIntervals: TimeInterval[] = manualOverrides
+      .filter((o) => o.action === 'cut' && o.reason === 'filler')
+      .map((o) => ({ start: o.start, end: o.end }));
+
+    item.keptSegmentCount = keptIntervals.length;
+    item.fillersCutCount = fillerIntervals.length;
+    item.timelinePreview = {
+      duration: totalDuration,
+      keptIntervals,
+      fillerIntervals,
+    };
+
+    if (keptIntervals.length === 0) {
+      item.status = 'warning';
+      item.edited = false;
+      item.stage = 'Skipped · 0s kept audio';
+      item.percent = 100;
+      item.trimmedDurationSec = 0;
+      item.log = 'Project has 0 kept segments after applying VAD config and manual overrides.';
+      return;
+    }
+
+    const crossfadeSec = Math.max(0, activeVadConfig.crossfadeMs) / 1000;
+    item.stage = `Exporting ${config.audioFormat.toUpperCase()}...`;
+    item.percent = 30;
+    this.emit();
+
+    const finalDuration = await exportTrimmedAudio(
+      sourceFilePath,
+      keptIntervals,
+      {
+        outputPath: audioRes.targetPath,
+        format: config.audioFormat,
+        bitrateKbps: config.bitrateKbps,
+        crossfadeMs: activeVadConfig.crossfadeMs,
+        normalizeLoudness: config.normalizeLoudness,
+        targetLufs: config.targetLufs,
+        exportTranscripts: config.exportTranscripts,
+      },
+      (prog) => {
+        item.stage = prog.message;
+        item.percent = 30 + Math.round(prog.percent * 0.65);
+        this.emit();
+      },
+      signal
+    );
+
+    const writtenOutputs: string[] = [audioRes.targetPath];
+    if (effectiveTranscript && effectiveTranscript.words.length > 0) {
+      const txPaths = await writeTranscriptOutputs(
+        audioRes.targetPath,
+        effectiveTranscript,
+        keptIntervals,
+        crossfadeSec,
+        config.exportTranscripts
+      );
+      writtenOutputs.push(...txPaths);
+    }
+
+    const savedSec = Math.max(0, totalDuration - finalDuration);
+    const savedPct = totalDuration > 0 ? Math.round((savedSec / totalDuration) * 100) : 0;
+
+    item.outputs = writtenOutputs;
+    item.trimmedDurationSec = finalDuration;
+    item.edited = false;
+    item.status = 'done';
+    item.stage = 'Export complete';
+    item.percent = 100;
+    item.log = `Exported from .ttrim (${manualOverrides.length} overrides, ${keptIntervals.length} clips, -${savedPct}%).`;
+    this.opts.onLog?.(`[DONE] ${item.fileName} -> ${audioRes.targetPath} (-${savedPct}%)`);
+  }
+}
+
+export async function writeTranscriptOutputs(
+  audioPath: string,
+  transcript: TranscriptData,
+  keptIntervals: TimeInterval[],
+  crossfadeSec: number,
+  formats: BatchJobConfig['exportTranscripts']
+): Promise<string[]> {
+  const written: string[] = [];
+  const basePath = audioPath.replace(/\.[^.]+$/, '');
+  const retimed = computeRetimedWords(transcript.words, keptIntervals, crossfadeSec);
+
+  if (formats.txt) {
+    const p = `${basePath}.txt`;
+    await fs.promises.writeFile(p, generateRetimedTxt(retimed), 'utf8');
+    written.push(p);
+  }
+  if (formats.srt) {
+    const p = `${basePath}.srt`;
+    await fs.promises.writeFile(p, generateRetimedSrt(retimed), 'utf8');
+    written.push(p);
+  }
+  if (formats.vtt) {
+    const p = `${basePath}.vtt`;
+    await fs.promises.writeFile(p, generateRetimedVtt(retimed), 'utf8');
+    written.push(p);
+  }
+  if (formats.json) {
+    const p = `${basePath}.json`;
+    await fs.promises.writeFile(
+      p,
+      generateRetimedJson(transcript, retimed, keptIntervals, crossfadeSec),
+      'utf8'
+    );
+    written.push(p);
+  }
+
+  return written;
+}

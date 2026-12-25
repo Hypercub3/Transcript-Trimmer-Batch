@@ -1,0 +1,211 @@
+import { contextBridge, ipcRenderer, webUtils } from 'electron';
+import {
+  AppSettings,
+  BatchJobConfig,
+  BatchRunnerSnapshot,
+  EditorSavePatch,
+  EditorSessionPayload,
+  ExportOptions,
+  ExportProgress,
+  ExportResult,
+  OpenRouterSttModel,
+  PreviousBatchSessionSummary,
+  ProjectFileData,
+  SingleExportPreferences,
+  StartupBehavior,
+  TimeInterval,
+  TranscribeOptions,
+  TranscribeProgress,
+  TranscriptData,
+  VadAnalysisData,
+  VadConfig,
+  VadPreset,
+} from '../shared/types';
+
+export interface BatchElectronApi {
+  getPathForFile: (file: File) => string;
+  pickFiles: (kind: 'media' | 'projects' | 'all') => Promise<string[]>;
+  pickFolders: () => Promise<string[]>;
+  pickOutputDir: (defaultPath?: string) => Promise<string | null>;
+  getBatchSnapshot: () => Promise<BatchRunnerSnapshot>;
+  addPaths: (paths: string[]) => Promise<{ addedCount: number; snapshot: BatchRunnerSnapshot }>;
+  removeItem: (id: string) => Promise<BatchRunnerSnapshot>;
+  setItemSelected: (id: string, selected: boolean) => Promise<BatchRunnerSnapshot>;
+  setAllSelected: (selected: boolean) => Promise<BatchRunnerSnapshot>;
+  clearCompleted: () => Promise<BatchRunnerSnapshot>;
+  clearAll: () => Promise<BatchRunnerSnapshot>;
+  removeSelected: () => Promise<BatchRunnerSnapshot>;
+  resetFailed: () => Promise<{ count: number; snapshot: BatchRunnerSnapshot }>;
+  resetAll: () => Promise<BatchRunnerSnapshot>;
+  resetItemVad: (itemId: string, batchVadConfig: VadConfig) => Promise<BatchRunnerSnapshot>;
+  recomputeInherited: (batchVadConfig: VadConfig) => Promise<BatchRunnerSnapshot>;
+  startBatch: (config: BatchJobConfig) => Promise<BatchRunnerSnapshot>;
+  transcribeAll: (config: BatchJobConfig) => Promise<BatchRunnerSnapshot>;
+  pauseBatch: () => Promise<BatchRunnerSnapshot>;
+  resumeBatch: () => Promise<BatchRunnerSnapshot>;
+  cancelBatch: () => Promise<BatchRunnerSnapshot>;
+  getPreviousSessionSummary: () => Promise<PreviousBatchSessionSummary | null>;
+  restorePreviousSession: () => Promise<{
+    snapshot: BatchRunnerSnapshot;
+    config: BatchJobConfig;
+    projectPath: string | null;
+    missingCount: number;
+    savedAt: string;
+  } | null>;
+  savePreviousSession: (
+    config: BatchJobConfig,
+    projectPath?: string | null
+  ) => Promise<PreviousBatchSessionSummary | null>;
+  savePreviousSessionSync: (config: BatchJobConfig, projectPath?: string | null) => boolean;
+  clearPreviousSession: () => Promise<void>;
+  // Batch Project (.tbatch) export & re-import
+  saveBatchProjectDialog: (defaultName: string) => Promise<string | null>;
+  openBatchProjectDialog: () => Promise<string | null>;
+  saveBatchProject: (
+    filePath: string,
+    config: BatchJobConfig
+  ) => Promise<{
+    filePath: string;
+    projectName: string;
+    fileCount: number;
+    savedAt: string;
+  }>;
+  loadBatchProject: (filePath: string) => Promise<{
+    filePath: string;
+    projectName: string;
+    savedAt: string;
+    config: BatchJobConfig;
+    snapshot: BatchRunnerSnapshot;
+    missingCount: number;
+  }>;
+  // Embedded single-file Editor APIs
+  openItemInEditor: (itemId: string) => Promise<EditorSessionPayload>;
+  saveEditorState: (patch: EditorSavePatch) => Promise<BatchRunnerSnapshot>;
+  transcribeInEditor: (params: {
+    filePath: string;
+    duration: number;
+    vad: VadAnalysisData | null;
+    options: TranscribeOptions;
+  }) => Promise<TranscriptData>;
+  saveProjectDialog: (defaultName: string) => Promise<string | null>;
+  saveProject: (filePath: string, data: ProjectFileData) => Promise<void>;
+  chooseExportPath: (defaultName: string, format: string) => Promise<string | null>;
+  runSingleExport: (params: {
+    inputPath: string;
+    keptIntervals: TimeInterval[];
+    options: ExportOptions;
+    transcript: TranscriptData | null;
+  }) => Promise<ExportResult>;
+  listSttModels: () => Promise<{
+    models: OpenRouterSttModel[];
+    fromLiveCatalog: boolean;
+    warning?: string;
+  }>;
+  getSettings: () => Promise<AppSettings>;
+  setApiKey: (apiKey: string) => Promise<AppSettings>;
+  saveSettings: (patch: {
+    customPresets?: VadPreset[];
+    defaultFillerWords?: string[];
+    lastModel?: string;
+    theme?: 'dark' | 'light';
+    startupBehavior?: StartupBehavior;
+    lastBatchConfig?: Partial<BatchJobConfig>;
+    lastSingleExportPrefs?: SingleExportPreferences;
+  }) => Promise<AppSettings>;
+  showInFolder: (filePath: string) => Promise<void>;
+  openPath: (targetPath: string) => Promise<void>;
+  onBatchUpdate: (cb: (snapshot: BatchRunnerSnapshot) => void) => () => void;
+  onEditorLoadProgress: (cb: (payload: { percent: number; message: string }) => void) => () => void;
+  onEditorTranscribeProgress: (cb: (payload: TranscribeProgress) => void) => () => void;
+  onEditorExportProgress: (cb: (payload: ExportProgress) => void) => () => void;
+  onMenuAction: (cb: (action: string) => void) => () => void;
+  onStartupOpenBatchProject: (cb: (filePath: string) => void) => () => void;
+}
+
+const api: BatchElectronApi = {
+  getPathForFile: (file: File) => webUtils.getPathForFile(file),
+  pickFiles: (kind) => ipcRenderer.invoke('dialog:pickFiles', kind),
+  pickFolders: () => ipcRenderer.invoke('dialog:pickFolders'),
+  pickOutputDir: (defaultPath) => ipcRenderer.invoke('dialog:pickOutputDir', defaultPath),
+  getBatchSnapshot: () => ipcRenderer.invoke('batch:getSnapshot'),
+  addPaths: (paths) => ipcRenderer.invoke('batch:addPaths', paths),
+  removeItem: (id) => ipcRenderer.invoke('batch:removeItem', id),
+  setItemSelected: (id, selected) => ipcRenderer.invoke('batch:setItemSelected', { id, selected }),
+  setAllSelected: (selected) => ipcRenderer.invoke('batch:setAllSelected', selected),
+  clearCompleted: () => ipcRenderer.invoke('batch:clearCompleted'),
+  clearAll: () => ipcRenderer.invoke('batch:clearAll'),
+  removeSelected: () => ipcRenderer.invoke('batch:removeSelected'),
+  resetFailed: () => ipcRenderer.invoke('batch:resetFailed'),
+  resetAll: () => ipcRenderer.invoke('batch:resetAll'),
+  resetItemVad: (itemId, batchVadConfig) =>
+    ipcRenderer.invoke('batch:resetItemVad', { itemId, batchVadConfig }),
+  recomputeInherited: (batchVadConfig) =>
+    ipcRenderer.invoke('batch:recomputeInherited', batchVadConfig),
+  startBatch: (config) => ipcRenderer.invoke('batch:start', config),
+  transcribeAll: (config) => ipcRenderer.invoke('batch:transcribeAll', config),
+  pauseBatch: () => ipcRenderer.invoke('batch:pause'),
+  resumeBatch: () => ipcRenderer.invoke('batch:resume'),
+  cancelBatch: () => ipcRenderer.invoke('batch:cancel'),
+  getPreviousSessionSummary: () => ipcRenderer.invoke('session:getPreviousSummary'),
+  restorePreviousSession: () => ipcRenderer.invoke('session:restorePrevious'),
+  savePreviousSession: (config, projectPath = null) =>
+    ipcRenderer.invoke('session:savePrevious', { config, projectPath }),
+  savePreviousSessionSync: (config, projectPath = null) =>
+    ipcRenderer.sendSync('session:savePreviousSync', { config, projectPath }),
+  clearPreviousSession: () => ipcRenderer.invoke('session:clearPrevious'),
+  saveBatchProjectDialog: (defaultName) =>
+    ipcRenderer.invoke('batchProject:saveDialog', defaultName),
+  openBatchProjectDialog: () => ipcRenderer.invoke('batchProject:openDialog'),
+  saveBatchProject: (filePath, config) =>
+    ipcRenderer.invoke('batchProject:save', { filePath, config }),
+  loadBatchProject: (filePath) => ipcRenderer.invoke('batchProject:load', filePath),
+  openItemInEditor: (itemId) => ipcRenderer.invoke('editor:openItem', itemId),
+  saveEditorState: (patch) => ipcRenderer.invoke('editor:saveState', patch),
+  transcribeInEditor: (params) => ipcRenderer.invoke('editor:transcribe', params),
+  saveProjectDialog: (defaultName) => ipcRenderer.invoke('editor:saveProjectDialog', defaultName),
+  saveProject: (filePath, data) => ipcRenderer.invoke('editor:saveProject', { filePath, data }),
+  chooseExportPath: (defaultName, format) =>
+    ipcRenderer.invoke('editor:chooseExportPath', { defaultName, format }),
+  runSingleExport: (params) => ipcRenderer.invoke('editor:runExport', params),
+  listSttModels: () => ipcRenderer.invoke('openrouter:listModels'),
+  getSettings: () => ipcRenderer.invoke('settings:get'),
+  setApiKey: (apiKey) => ipcRenderer.invoke('settings:setApiKey', apiKey),
+  saveSettings: (patch) => ipcRenderer.invoke('settings:save', patch),
+  showInFolder: (filePath) => ipcRenderer.invoke('shell:showInFolder', filePath),
+  openPath: (targetPath) => ipcRenderer.invoke('shell:openPath', targetPath),
+  onBatchUpdate: (cb) => {
+    const handler = (_evt: Electron.IpcRendererEvent, snapshot: BatchRunnerSnapshot) => cb(snapshot);
+    ipcRenderer.on('batch:update', handler);
+    return () => ipcRenderer.removeListener('batch:update', handler);
+  },
+  onEditorLoadProgress: (cb) => {
+    const handler = (
+      _evt: Electron.IpcRendererEvent,
+      payload: { percent: number; message: string }
+    ) => cb(payload);
+    ipcRenderer.on('editor:loadProgress', handler);
+    return () => ipcRenderer.removeListener('editor:loadProgress', handler);
+  },
+  onEditorTranscribeProgress: (cb) => {
+    const handler = (_evt: Electron.IpcRendererEvent, payload: TranscribeProgress) => cb(payload);
+    ipcRenderer.on('editor:transcribeProgress', handler);
+    return () => ipcRenderer.removeListener('editor:transcribeProgress', handler);
+  },
+  onEditorExportProgress: (cb) => {
+    const handler = (_evt: Electron.IpcRendererEvent, payload: ExportProgress) => cb(payload);
+    ipcRenderer.on('editor:exportProgress', handler);
+    return () => ipcRenderer.removeListener('editor:exportProgress', handler);
+  },
+  onMenuAction: (cb) => {
+    const handler = (_evt: Electron.IpcRendererEvent, action: string) => cb(action);
+    ipcRenderer.on('menu:action', handler);
+    return () => ipcRenderer.removeListener('menu:action', handler);
+  },
+  onStartupOpenBatchProject: (cb) => {
+    const handler = (_evt: Electron.IpcRendererEvent, filePath: string) => cb(filePath);
+    ipcRenderer.on('startup:openBatchProject', handler);
+    return () => ipcRenderer.removeListener('startup:openBatchProject', handler);
+  },
+};
+
+contextBridge.exposeInMainWorld('batchApi', api);

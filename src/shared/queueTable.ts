@@ -1,0 +1,174 @@
+import { BatchFileItem, BatchItemStatus } from './types';
+
+export type QueueSortField = 'fileName' | 'duration' | 'progress' | 'status';
+export type SortDirection = 'asc' | 'desc';
+
+export interface QueueSortState {
+  field: QueueSortField;
+  direction: SortDirection;
+}
+
+export type ResizableColumnId = 'source' | 'duration' | 'progress' | 'status' | 'actions';
+export type QueueColumnWidths = Record<ResizableColumnId, number>;
+
+export const SELECT_COLUMN_WIDTH = 36;
+
+export const DEFAULT_QUEUE_COLUMN_WIDTHS: QueueColumnWidths = {
+  source: 380,
+  duration: 135,
+  progress: 260,
+  status: 110,
+  actions: 136,
+};
+
+export const MIN_QUEUE_COLUMN_WIDTHS: QueueColumnWidths = {
+  source: 160,
+  duration: 85,
+  progress: 130,
+  status: 80,
+  actions: 105,
+};
+
+export const MAX_QUEUE_COLUMN_WIDTHS: QueueColumnWidths = {
+  source: 1400,
+  duration: 380,
+  progress: 700,
+  status: 280,
+  actions: 320,
+};
+
+export const RESIZABLE_COLUMN_IDS: readonly ResizableColumnId[] = [
+  'source',
+  'duration',
+  'progress',
+  'status',
+  'actions',
+];
+
+const SORT_FIELDS = new Set<QueueSortField>(['fileName', 'duration', 'progress', 'status']);
+
+const STATUS_RANK: Record<BatchItemStatus, number> = {
+  running: 0,
+  queued: 1,
+  done: 2,
+  warning: 3,
+  skipped: 4,
+  failed: 5,
+  cancelled: 6,
+};
+
+const naturalCollator = new Intl.Collator(undefined, {
+  numeric: true,
+  sensitivity: 'base',
+});
+
+export function compareNatural(a: string, b: string): number {
+  return naturalCollator.compare(a, b);
+}
+
+/**
+ * Cycles sort state on heading click:
+ * - New column: ascending
+ * - Same column (asc): descending
+ * - Same column (desc): null (default queue order)
+ */
+export function nextSortState(
+  current: QueueSortState | null,
+  field: QueueSortField
+): QueueSortState | null {
+  if (!current || current.field !== field) {
+    return { field, direction: 'asc' };
+  }
+  if (current.direction === 'asc') {
+    return { field, direction: 'desc' };
+  }
+  return null;
+}
+
+/**
+ * Returns a new array sorted according to `sort`, or a shallow copy in original
+ * queue order when `sort` is null.
+ */
+export function sortQueueItems(
+  items: readonly BatchFileItem[],
+  sort: QueueSortState | null
+): BatchFileItem[] {
+  const copy = [...items];
+  if (!sort) return copy;
+
+  const dir = sort.direction === 'asc' ? 1 : -1;
+
+  copy.sort((a, b) => {
+    let primary = 0;
+
+    switch (sort.field) {
+      case 'fileName': {
+        primary = compareNatural(a.fileName, b.fileName);
+        if (primary === 0) {
+          primary = compareNatural(a.filePath, b.filePath);
+        }
+        return primary * dir;
+      }
+      case 'duration': {
+        primary = a.durationSec - b.durationSec;
+        if (primary !== 0) return primary * dir;
+        return compareNatural(a.fileName, b.fileName);
+      }
+      case 'progress': {
+        primary = a.percent - b.percent;
+        if (primary === 0) {
+          primary = compareNatural(a.stage, b.stage);
+        }
+        if (primary !== 0) return primary * dir;
+        return compareNatural(a.fileName, b.fileName);
+      }
+      case 'status': {
+        primary = (STATUS_RANK[a.status] ?? 99) - (STATUS_RANK[b.status] ?? 99);
+        if (primary !== 0) return primary * dir;
+        return compareNatural(a.fileName, b.fileName);
+      }
+    }
+  });
+
+  return copy;
+}
+
+export function clampColumnWidth(col: ResizableColumnId, width: number): number {
+  if (!Number.isFinite(width)) return DEFAULT_QUEUE_COLUMN_WIDTHS[col];
+  return Math.round(
+    Math.min(MAX_QUEUE_COLUMN_WIDTHS[col], Math.max(MIN_QUEUE_COLUMN_WIDTHS[col], width))
+  );
+}
+
+export function sanitizeColumnWidths(raw: unknown): QueueColumnWidths | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  const result = { ...DEFAULT_QUEUE_COLUMN_WIDTHS };
+  let hasAnyValid = false;
+
+  for (const id of RESIZABLE_COLUMN_IDS) {
+    const val = obj[id];
+    if (typeof val === 'number' && Number.isFinite(val)) {
+      result[id] = clampColumnWidth(id, val);
+      hasAnyValid = true;
+    }
+  }
+
+  return hasAnyValid ? result : null;
+}
+
+export function sanitizeSortState(raw: unknown): QueueSortState | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  if (
+    typeof obj.field === 'string' &&
+    SORT_FIELDS.has(obj.field as QueueSortField) &&
+    (obj.direction === 'asc' || obj.direction === 'desc')
+  ) {
+    return {
+      field: obj.field as QueueSortField,
+      direction: obj.direction,
+    };
+  }
+  return null;
+}

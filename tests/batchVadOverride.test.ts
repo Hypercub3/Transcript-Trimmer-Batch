@@ -1,0 +1,129 @@
+import { describe, expect, it } from 'vitest';
+import { BatchRunner } from '../src/main/batchRunner';
+import {
+  BatchFileItem,
+  DEFAULT_VAD_CONFIG,
+  VadAnalysisData,
+  VadConfig,
+} from '../src/shared/types';
+
+function makeMockItem(id: string, status: BatchFileItem['status'] = 'done'): BatchFileItem {
+  return {
+    id,
+    filePath: `C:\\Audio\\${id}.wav`,
+    fileName: `${id}.wav`,
+    relativeDir: '',
+    ext: 'WAV',
+    isProject: false,
+    durationSec: 4.0,
+    fileSizeBytes: 128000,
+    selected: true,
+    status,
+    stage: status === 'done' ? 'Export complete' : 'Queued',
+    percent: status === 'done' ? 100 : 0,
+    trimmedDurationSec: null,
+    keptSegmentCount: null,
+    fillersCutCount: 0,
+    outputs: status === 'done' ? [`C:\\Out\\${id}_trimmed.mp3`] : [],
+    timelinePreview: null,
+    log: '',
+    error: null,
+    cachedVad: true,
+    cachedTranscript: false,
+    hasCustomVad: false,
+    customVadConfig: null,
+    manualOverrideCount: 0,
+    wordEditCount: 0,
+    hasTranscript: false,
+    edited: false,
+    projectPath: null,
+  };
+}
+
+function makeMockVad(): VadAnalysisData {
+  // 125 frames @ 0.032s = 4.0s. Quiet speech (0.45) at frames 20..50, loud speech (0.9) at 70..100
+  const probs = new Array<number>(125).fill(0.05);
+  for (let i = 20; i < 50; i++) probs[i] = 0.45;
+  for (let i = 70; i < 100; i++) probs[i] = 0.9;
+  return {
+    sampleRate: 16000,
+    frameSamples: 512,
+    hopSec: 0.032,
+    totalDuration: 4.0,
+    probabilities: probs,
+  };
+}
+
+describe('BatchRunner per-file VAD override & edit state', () => {
+  it('pins Custom VAD on edited file, re-queues already-exported file, and protects it from Batch VAD updates', () => {
+    const runner = new BatchRunner({ getApiKey: () => null });
+    const itemA = makeMockItem('a', 'done');
+    const itemB = makeMockItem('b', 'done');
+    runner.setItems([itemA, itemB]);
+
+    const vad = makeMockVad();
+
+    // Seed item B as inheriting Batch VAD (startThreshold 0.50 -> keeps only loud burst = 1 segment)
+    runner.saveEditorState({
+      itemId: 'b',
+      vad,
+      waveform: null,
+      transcript: null,
+      manualOverrides: [],
+      wordEdits: {},
+      fillerWords: [],
+      hasCustomVad: false,
+      customVadConfig: null,
+      effectiveVadConfig: { ...DEFAULT_VAD_CONFIG },
+      projectPath: null,
+      markEdited: false,
+    });
+
+    // Edit item A with Custom VAD (lower startThreshold 0.35 -> keeps BOTH bursts = 2 segments) + 1 manual cut
+    const customVad: VadConfig = { ...DEFAULT_VAD_CONFIG, startThreshold: 0.35, endThreshold: 0.25 };
+    let snap = runner.saveEditorState({
+      itemId: 'a',
+      vad,
+      waveform: null,
+      transcript: null,
+      manualOverrides: [{ id: 'm1', start: 0.0, end: 0.2, action: 'cut', reason: 'waveform' }],
+      wordEdits: {},
+      fillerWords: [],
+      hasCustomVad: true,
+      customVadConfig: customVad,
+      effectiveVadConfig: customVad,
+      projectPath: null,
+      markEdited: true,
+    });
+
+    const aAfterEdit = snap.items.find((i) => i.id === 'a')!;
+    expect(aAfterEdit.hasCustomVad).toBe(true);
+    expect(aAfterEdit.customVadConfig?.startThreshold).toBe(0.35);
+    expect(aAfterEdit.edited).toBe(true);
+    expect(aAfterEdit.status).toBe('queued'); // re-queued for Run Batch!
+    expect(aAfterEdit.manualOverrideCount).toBe(1);
+    expect(aAfterEdit.keptSegmentCount).toBe(2);
+
+    // Now change the global Batch VAD to aggressive (0.95 -> 0 segments)
+    const aggressiveBatch: VadConfig = { ...DEFAULT_VAD_CONFIG, startThreshold: 0.95, endThreshold: 0.85 };
+    snap = runner.recomputeInheritedPreviews(aggressiveBatch);
+
+    const aAfterBatchChange = snap.items.find((i) => i.id === 'a')!;
+    const bAfterBatchChange = snap.items.find((i) => i.id === 'b')!;
+
+    // Item A stays protected with its Custom VAD (still 2 segments)
+    expect(aAfterBatchChange.hasCustomVad).toBe(true);
+    expect(aAfterBatchChange.keptSegmentCount).toBe(2);
+
+    // Item B inherited the new Batch VAD (drops to 0 segments)
+    expect(bAfterBatchChange.hasCustomVad).toBe(false);
+    expect(bAfterBatchChange.keptSegmentCount).toBe(0);
+
+    // Resetting item A back to Batch VAD re-attaches it to aggressiveBatch (0 segments)
+    snap = runner.resetItemVadToBatch('a', aggressiveBatch);
+    const aAfterReset = snap.items.find((i) => i.id === 'a')!;
+    expect(aAfterReset.hasCustomVad).toBe(false);
+    expect(aAfterReset.customVadConfig).toBeNull();
+    expect(aAfterReset.keptSegmentCount).toBe(0);
+  });
+});
