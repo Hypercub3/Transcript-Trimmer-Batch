@@ -1,14 +1,30 @@
 import {
   BatchCollisionPolicy,
   BatchJobConfig,
+  DEFAULT_FILLER_WORDS,
   InlineTimelineItem,
   ManualOverride,
   TimeInterval,
   TranscriptData,
   VadAnalysisData,
   VadConfig,
+  VadPreset,
   WordToken,
 } from './types';
+
+export function vadConfigsEqual(a: VadConfig, b: VadConfig): boolean {
+  return (
+    a.startThreshold === b.startThreshold &&
+    a.endThreshold === b.endThreshold &&
+    a.minSilenceMs === b.minSilenceMs &&
+    a.minSpeechMs === b.minSpeechMs &&
+    a.prePadMs === b.prePadMs &&
+    a.postPadMs === b.postPadMs &&
+    a.mergeGapMs === b.mergeGapMs &&
+    a.crossfadeMs === b.crossfadeMs &&
+    a.useTranscriptWordGaps === b.useTranscriptWordGaps
+  );
+}
 
 const EPSILON = 0.001; // 1 ms
 
@@ -224,16 +240,16 @@ export function normalizeWordForMatch(text: string): string {
 }
 
 /**
- * Match transcript words against a filler-word list (supports single words and multi-word phrases
- * like "you know") and produce padded manual cut overrides identical to the interactive editor.
+ * Find indices of all transcript words matching any single-word filler or multi-word
+ * filler phrase (e.g. "um", "you know"). Shared by both Batch mode and the Interactive Editor.
  */
-export function buildFillerWordOverrides(
-  words: WordToken[],
-  fillerWords: string[],
-  totalDuration: number
-): { overrides: ManualOverride[]; matchedWordCount: number } {
-  if (words.length === 0 || fillerWords.length === 0 || totalDuration <= 0) {
-    return { overrides: [], matchedWordCount: 0 };
+export function findFillerWordIndices(
+  words: readonly WordToken[],
+  fillerWords: readonly string[]
+): Set<number> {
+  const matchedIndices = new Set<number>();
+  if (words.length === 0 || fillerWords.length === 0) {
+    return matchedIndices;
   }
 
   const singleFillers = new Set<string>();
@@ -252,7 +268,6 @@ export function buildFillerWordOverrides(
   }
 
   const normalizedWords = words.map((w) => normalizeWordForMatch(w.editedText ?? w.text));
-  const matchedIndices = new Set<number>();
 
   for (let i = 0; i < normalizedWords.length; i++) {
     const norm = normalizedWords[i];
@@ -278,6 +293,24 @@ export function buildFillerWordOverrides(
       }
     }
   }
+
+  return matchedIndices;
+}
+
+/**
+ * Match transcript words against a filler-word list (supports single words and multi-word phrases
+ * like "you know") and produce padded manual cut overrides identical to the interactive editor.
+ */
+export function buildFillerWordOverrides(
+  words: WordToken[],
+  fillerWords: string[],
+  totalDuration: number
+): { overrides: ManualOverride[]; matchedWordCount: number } {
+  if (words.length === 0 || fillerWords.length === 0 || totalDuration <= 0) {
+    return { overrides: [], matchedWordCount: 0 };
+  }
+
+  const matchedIndices = findFillerWordIndices(words, fillerWords);
 
   if (matchedIndices.size === 0) {
     return { overrides: [], matchedWordCount: 0 };
@@ -759,11 +792,16 @@ export function resolveBatchOutputPath(params: {
  */
 export function buildCliCommandPreview(
   config: BatchJobConfig,
-  sampleInputDir = 'C:\\Recordings'
+  sampleInputDir = 'C:\\Recordings',
+  customPresets: readonly VadPreset[] = []
 ): string {
-  const presetSlug = config.vadPresetId.replace(/^preset-/, '') || 'natural';
+  const isCustomVad = !config.vadPresetId || config.vadPresetId === 'custom';
+  const matchedCustomPreset = customPresets.find((p) => p.id === config.vadPresetId);
+  const presetSlug = matchedCustomPreset
+    ? matchedCustomPreset.name
+    : config.vadPresetId.replace(/^preset-/, '') || 'natural';
   const lines: string[] = [
-    `"Transcript Trimmer Batch.exe" --batch`,
+    `& ".\\Transcript Trimmer Batch.exe" --batch`,
     `  --input "${sampleInputDir}"`,
   ];
 
@@ -774,7 +812,18 @@ export function buildCliCommandPreview(
   lines.push(`  --mode ${config.workflowMode}`);
 
   if (config.workflowMode !== 'export-ttrim') {
-    lines.push(`  --vad-preset ${presetSlug}`);
+    if (isCustomVad) {
+      const v = config.vadConfig;
+      lines.push(
+        `  --start-threshold ${v.startThreshold.toFixed(2)} --end-threshold ${v.endThreshold.toFixed(2)} --min-silence ${v.minSilenceMs} --min-speech ${v.minSpeechMs}`
+      );
+      lines.push(
+        `  --pre-pad ${v.prePadMs} --post-pad ${v.postPadMs} --merge-gap ${v.mergeGapMs} --crossfade ${v.crossfadeMs}`
+      );
+    } else {
+      const formattedPreset = /\s/.test(presetSlug) ? `"${presetSlug}"` : presetSlug;
+      lines.push(`  --vad-preset ${formattedPreset}`);
+    }
     if (config.vadConfig.useTranscriptWordGaps && config.transcribeEnabled) {
       lines.push(`  --trim-word-gaps`);
     }
@@ -790,6 +839,17 @@ export function buildCliCommandPreview(
     }
     if (config.autoCutFillers) {
       lines.push(`  --cut-fillers`);
+      const normalizedCur = config.fillerWords.map((w) => w.trim().toLowerCase()).filter(Boolean);
+      const normalizedDef = DEFAULT_FILLER_WORDS.map((w) => w.toLowerCase());
+      if (
+        normalizedCur.length > 0 &&
+        (normalizedCur.length !== normalizedDef.length ||
+          normalizedCur.some((w, idx) => w !== normalizedDef[idx]))
+      ) {
+        lines.push(`  --fillers "${normalizedCur.join(',')}"`);
+      }
+    } else {
+      lines.push(`  --no-cut-fillers`);
     }
   }
 

@@ -2,6 +2,7 @@ using System;
 using System.Diagnostics;
 using System.IO;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Windows.Forms;
 
@@ -13,9 +14,39 @@ using System.Windows.Forms;
 
 internal static class Program
 {
+    private const int ATTACH_PARENT_PROCESS = -1;
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool AttachConsole(int dwProcessId);
+
     [STAThread]
     private static int Main(string[] args)
     {
+#if CONSOLE_CLI
+        bool isHeadlessBatch = true;
+        if (args.Length == 0)
+        {
+            args = new[] { "--help" };
+        }
+#else
+        bool isHeadlessBatch = false;
+        foreach (string arg in args)
+        {
+            if (string.Equals(arg, "--batch", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(arg, "--help", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(arg, "-h", StringComparison.OrdinalIgnoreCase))
+            {
+                isHeadlessBatch = true;
+                break;
+            }
+        }
+
+        if (isHeadlessBatch)
+        {
+            AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+#endif
+
         try
         {
             string rootDir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
@@ -25,12 +56,9 @@ internal static class Program
 
             if (!File.Exists(electronExe))
             {
-                MessageBox.Show(
-                    "Electron runtime was not found at:\n" + electronExe + "\n\nPlease run 'npm install' in the project folder first.",
-                    "Transcript Trimmer Batch",
-                    MessageBoxButtons.OK,
-                    MessageBoxIcon.Error
-                );
+                string msg = "Electron runtime was not found at:\n" + electronExe + "\n\nPlease run 'npm install' in the project folder first.";
+                if (isHeadlessBatch) Console.Error.WriteLine(msg);
+                else MessageBox.Show(msg, "Transcript Trimmer Batch", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return 1;
             }
 
@@ -52,28 +80,19 @@ internal static class Program
                     buildProc.WaitForExit();
                     if (buildProc.ExitCode != 0)
                     {
-                        MessageBox.Show(
-                            "Failed to build Transcript Trimmer Batch before launching:\n\n" + err,
-                            "Transcript Trimmer Batch",
-                            MessageBoxButtons.OK,
-                            MessageBoxIcon.Error
-                        );
+                        string msg = "Failed to build Transcript Trimmer Batch before launching:\n\n" + err;
+                        if (isHeadlessBatch) Console.Error.WriteLine(msg);
+                        else MessageBox.Show(msg, "Transcript Trimmer Batch", MessageBoxButtons.OK, MessageBoxIcon.Error);
                         return buildProc.ExitCode;
                     }
                 }
             }
 
-            bool isHeadlessBatch = false;
             var argBuilder = new StringBuilder(".");
             foreach (string arg in args)
             {
                 if (!string.IsNullOrWhiteSpace(arg))
                 {
-                    if (string.Equals(arg, "--batch", StringComparison.OrdinalIgnoreCase) ||
-                        string.Equals(arg, "--help", StringComparison.OrdinalIgnoreCase))
-                    {
-                        isHeadlessBatch = true;
-                    }
                     argBuilder.Append(" \"");
                     argBuilder.Append(arg.Replace("\"", "\\\""));
                     argBuilder.Append("\"");
@@ -86,12 +105,18 @@ internal static class Program
                 Arguments = argBuilder.ToString(),
                 WorkingDirectory = rootDir,
                 UseShellExecute = false,
-                CreateNoWindow = true
+                CreateNoWindow = true,
+                RedirectStandardOutput = isHeadlessBatch,
+                RedirectStandardError = isHeadlessBatch
             };
 
             var proc = Process.Start(startInfo);
             if (isHeadlessBatch && proc != null)
             {
+                proc.OutputDataReceived += (s, e) => { if (e.Data != null) Console.Out.WriteLine(e.Data); };
+                proc.ErrorDataReceived += (s, e) => { if (e.Data != null) Console.Error.WriteLine(e.Data); };
+                proc.BeginOutputReadLine();
+                proc.BeginErrorReadLine();
                 proc.WaitForExit();
                 return proc.ExitCode;
             }
@@ -99,12 +124,9 @@ internal static class Program
         }
         catch (Exception ex)
         {
-            MessageBox.Show(
-                "Could not launch Transcript Trimmer Batch:\n\n" + ex.Message,
-                "Transcript Trimmer Batch",
-                MessageBoxButtons.OK,
-                MessageBoxIcon.Error
-            );
+            string msg = "Could not launch Transcript Trimmer Batch:\n\n" + ex.Message;
+            if (isHeadlessBatch) Console.Error.WriteLine(msg);
+            else MessageBox.Show(msg, "Transcript Trimmer Batch", MessageBoxButtons.OK, MessageBoxIcon.Error);
             return 1;
         }
     }

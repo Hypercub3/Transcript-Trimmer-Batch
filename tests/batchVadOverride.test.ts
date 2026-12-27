@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { BatchRunner } from '../src/main/batchRunner';
 import {
   BatchFileItem,
+  DEFAULT_BATCH_CONFIG,
   DEFAULT_VAD_CONFIG,
   VadAnalysisData,
   VadConfig,
@@ -125,5 +126,36 @@ describe('BatchRunner per-file VAD override & edit state', () => {
     expect(aAfterReset.hasCustomVad).toBe(false);
     expect(aAfterReset.customVadConfig).toBeNull();
     expect(aAfterReset.keptSegmentCount).toBe(0);
+  });
+
+  it('skips .ttrim project items cleanly in prep-ttrim mode and supports resetSelectedToQueued', async () => {
+    const runner = new BatchRunner({ getApiKey: () => null });
+    const projItem: BatchFileItem = {
+      ...makeMockItem('proj', 'queued'),
+      filePath: 'C:\\Audio\\episode.ttrim',
+      fileName: 'episode.ttrim',
+      ext: 'TTRIM',
+      isProject: true,
+      projectPath: 'C:\\Audio\\episode.ttrim',
+    };
+    const doneItem = makeMockItem('done-item', 'done');
+    doneItem.selected = false;
+
+    runner.setItems([projItem, doneItem]);
+
+    const afterPrep = await runner.start({
+      ...DEFAULT_BATCH_CONFIG,
+      workflowMode: 'prep-ttrim',
+    });
+    const p = afterPrep.items.find((i) => i.id === 'proj')!;
+    expect(p.status).toBe('skipped');
+    expect(p.stage).toContain('.ttrim');
+
+    // Only checked items are re-queued by resetSelectedToQueued
+    const requeued = runner.resetSelectedToQueued();
+    expect(requeued).toBe(1);
+    const snap = runner.getSnapshot();
+    expect(snap.items.find((i) => i.id === 'proj')!.status).toBe('queued');
+    expect(snap.items.find((i) => i.id === 'done-item')!.status).toBe('done');
   });
 });

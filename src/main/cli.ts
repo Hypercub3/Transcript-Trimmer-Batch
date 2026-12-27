@@ -18,29 +18,38 @@ export interface ParsedBatchCli {
 }
 
 export const CLI_HELP_TEXT = `
-Transcript Trimmer Batch — Headless CLI
+Transcript Trimmer Batch -- Headless CLI
 
 Usage:
-  "Transcript Trimmer Batch.exe" --batch --input <file-or-dir> [options]
+  & ".\\Transcript Trimmer Batch.exe" --batch --input <file-or-dir> [options]
 
 Options:
   --input, -i <path>          Input media file, .ttrim project, or folder (repeatable)
   --output, -o <dir>          Output folder (defaults to alongside each source file)
   --mode <mode>               trim-export | prep-ttrim | export-ttrim (default: trim-export)
   --vad-preset <id-or-name>   natural | tight | podcast | aggressive | <custom preset name>
+  --start-threshold <0.05-0.95> Silero speech start probability threshold
+  --end-threshold <0.05-0.95> Silero speech end (hysteresis) probability threshold
+  --min-silence <ms>          Minimum silence duration before trimming (50-4000)
+  --min-speech <ms>           Minimum continuous speech burst to keep (30-1500)
+  --pre-pad <ms>              Pre-speech padding in ms (0-800)
+  --post-pad <ms>             Post-speech padding in ms (0-800)
+  --merge-gap <ms>            Merge kept segments separated by less than this (0-1500)
+  --crossfade <ms>            Splice crossfade in ms (0-500, default: preset value)
   --transcribe                Enable OpenRouter speech-to-text transcription
   --model <model-id>          OpenRouter STT model (default: openai/whisper-large-v3-turbo)
   --language <code>           Language code or auto (default: auto)
   --diarize                   Enable speaker diarization
-  --cut-fillers               Automatically cut default filler words (requires --transcribe)
+  --cut-fillers               Automatically cut filler words when transcribing (default: on)
+  --no-cut-fillers            Disable automatic filler-word cutting when transcribing
+  --fillers <csv>             Comma-separated filler words/phrases (e.g. "um,uh,you know")
   --trim-word-gaps            Also trim pauses between adjacent transcript words
   --format <fmt>              mp3 | wav | m4a | flac | ogg (default: mp3)
   --bitrate <kbps>            Lossy audio bitrate (default: 192)
-  --crossfade <ms>            Splice crossfade in ms (default: preset value)
   --lufs <target>             Enable EBU R128 loudness normalization (e.g. -16, -14, -19)
   --transcripts <list>        Comma-separated: txt,srt,vtt,json
   --save-ttrim                Also save a companion .ttrim project per file
-  --pattern <tpl>             Output naming pattern (default: {name}_trimmed)
+  --pattern <tpl>             Output naming pattern for audio export (default: {name}_trimmed)
   --on-exists <policy>        skip | overwrite | suffix (default: skip)
   --flat                      Do not preserve input subfolder structure
   --workers <1-4>             Parallel local VAD/FFmpeg workers (default: 2)
@@ -127,6 +136,78 @@ export function parseBatchCliArgs(
         i++;
         break;
       }
+      case '--start-threshold': {
+        const v = Number(readVal(i, arg));
+        if (!Number.isFinite(v) || v < 0.05 || v > 0.95) {
+          throw new Error(`Invalid --start-threshold "${args[i + 1]}" (must be 0.05-0.95).`);
+        }
+        config.vadConfig.startThreshold = v;
+        if (config.vadConfig.endThreshold > v) config.vadConfig.endThreshold = v;
+        config.vadPresetId = 'custom';
+        i++;
+        break;
+      }
+      case '--end-threshold': {
+        const v = Number(readVal(i, arg));
+        if (!Number.isFinite(v) || v < 0.05 || v > 0.95) {
+          throw new Error(`Invalid --end-threshold "${args[i + 1]}" (must be 0.05-0.95).`);
+        }
+        config.vadConfig.endThreshold = v;
+        if (v > config.vadConfig.startThreshold) config.vadConfig.startThreshold = v;
+        config.vadPresetId = 'custom';
+        i++;
+        break;
+      }
+      case '--min-silence': {
+        const v = Number(readVal(i, arg));
+        if (!Number.isFinite(v) || v < 50 || v > 4000) {
+          throw new Error(`Invalid --min-silence "${args[i + 1]}" (must be 50-4000 ms).`);
+        }
+        config.vadConfig.minSilenceMs = Math.round(v);
+        config.vadPresetId = 'custom';
+        i++;
+        break;
+      }
+      case '--min-speech': {
+        const v = Number(readVal(i, arg));
+        if (!Number.isFinite(v) || v < 30 || v > 1500) {
+          throw new Error(`Invalid --min-speech "${args[i + 1]}" (must be 30-1500 ms).`);
+        }
+        config.vadConfig.minSpeechMs = Math.round(v);
+        config.vadPresetId = 'custom';
+        i++;
+        break;
+      }
+      case '--pre-pad': {
+        const v = Number(readVal(i, arg));
+        if (!Number.isFinite(v) || v < 0 || v > 800) {
+          throw new Error(`Invalid --pre-pad "${args[i + 1]}" (must be 0-800 ms).`);
+        }
+        config.vadConfig.prePadMs = Math.round(v);
+        config.vadPresetId = 'custom';
+        i++;
+        break;
+      }
+      case '--post-pad': {
+        const v = Number(readVal(i, arg));
+        if (!Number.isFinite(v) || v < 0 || v > 800) {
+          throw new Error(`Invalid --post-pad "${args[i + 1]}" (must be 0-800 ms).`);
+        }
+        config.vadConfig.postPadMs = Math.round(v);
+        config.vadPresetId = 'custom';
+        i++;
+        break;
+      }
+      case '--merge-gap': {
+        const v = Number(readVal(i, arg));
+        if (!Number.isFinite(v) || v < 0 || v > 1500) {
+          throw new Error(`Invalid --merge-gap "${args[i + 1]}" (must be 0-1500 ms).`);
+        }
+        config.vadConfig.mergeGapMs = Math.round(v);
+        config.vadPresetId = 'custom';
+        i++;
+        break;
+      }
       case '--transcribe':
         config.transcribeEnabled = true;
         break;
@@ -147,6 +228,15 @@ export function parseBatchCliArgs(
       case '--no-cut-fillers':
         config.autoCutFillers = false;
         break;
+      case '--fillers': {
+        const list = readVal(i, arg)
+          .split(',')
+          .map((s) => s.trim().toLowerCase())
+          .filter(Boolean);
+        config.fillerWords = list;
+        i++;
+        break;
+      }
       case '--trim-word-gaps':
         config.vadConfig.useTranscriptWordGaps = true;
         break;
@@ -243,6 +333,9 @@ export function parseBatchCliArgs(
         i++;
         break;
       default:
+        if (arg.startsWith('-')) {
+          throw new Error(`Unknown CLI option "${arg}". Run with --help for usage.`);
+        }
         break;
     }
   }

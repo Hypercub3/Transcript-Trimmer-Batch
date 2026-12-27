@@ -65,8 +65,49 @@ describe('parseBatchCliArgs', () => {
     expect(parsed.config.maxRetries).toBe(5);
   });
 
-  it('rejects invalid worker counts and unknown presets', () => {
+  it('rejects invalid worker counts, unknown presets, and unknown CLI flags', () => {
     expect(() => parseBatchCliArgs(['--batch', '--workers', '9'])).toThrow(/workers/i);
     expect(() => parseBatchCliArgs(['--batch', '--vad-preset', 'nonexistent'])).toThrow(/preset/i);
+    expect(() => parseBatchCliArgs(['--batch', '--bogus-flag'])).toThrow(/unknown cli option/i);
+  });
+
+  it('parses granular custom VAD flags, --no-cut-fillers, and --fillers', () => {
+    const parsed = parseBatchCliArgs([
+      '--batch',
+      '--input',
+      'C:\\Audio',
+      '--start-threshold',
+      '0.62',
+      '--end-threshold',
+      '0.40',
+      '--min-silence',
+      '350',
+      '--min-speech',
+      '140',
+      '--pre-pad',
+      '80',
+      '--post-pad',
+      '90',
+      '--merge-gap',
+      '110',
+      '--crossfade',
+      '25',
+      '--transcribe',
+      '--no-cut-fillers',
+      '--fillers',
+      'um,uh,you know',
+    ]);
+
+    expect(parsed.config.vadPresetId).toBe('custom');
+    expect(parsed.config.vadConfig.startThreshold).toBe(0.62);
+    expect(parsed.config.vadConfig.endThreshold).toBe(0.4);
+    expect(parsed.config.vadConfig.minSilenceMs).toBe(350);
+    expect(parsed.config.vadConfig.minSpeechMs).toBe(140);
+    expect(parsed.config.vadConfig.prePadMs).toBe(80);
+    expect(parsed.config.vadConfig.postPadMs).toBe(90);
+    expect(parsed.config.vadConfig.mergeGapMs).toBe(110);
+    expect(parsed.config.vadConfig.crossfadeMs).toBe(25);
+    expect(parsed.config.autoCutFillers).toBe(false);
+    expect(parsed.config.fillerWords).toEqual(['um', 'uh', 'you know']);
   });
 });

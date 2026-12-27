@@ -34,9 +34,9 @@ Requires **Node.js 20+** on Windows x64.
 npm install
 npm run dev            # Launch Electron + Vite dev server
 npm run build          # Build Electron main/preload/vadWorker + React renderer
-npm run build:launcher # Compile Transcript Trimmer Batch.exe native launcher
+npm run build:launcher # Compile Transcript Trimmer Batch.exe (GUI) & ttrim-batch.exe (console CLI)
 npm run prepare:ffmpeg # Stage static Windows x64 FFmpeg & FFprobe into resources/bin/
-npm test               # Run Vitest unit test suite (26 tests across 6 suites)
+npm test               # Run Vitest unit test suite (35 tests across 8 suites)
 npm run typecheck      # Run TypeScript type check
 npm run dist:win       # Build NSIS installer, portable .exe, portable .zip & SHA256SUMS.txt
 npm run dist:portable  # Build portable .exe, portable .zip & SHA256SUMS.txt only

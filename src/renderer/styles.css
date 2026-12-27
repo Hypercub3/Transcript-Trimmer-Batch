@@ -1135,6 +1135,8 @@ body,
   border-radius: 12px;
   box-shadow: var(--shadow);
   overflow: hidden;
+  display: flex;
+  flex-direction: column;
 }
 
 .modal-wide {
@@ -1995,6 +1997,8 @@ input[type='range'] {
   max-width: 700px;
   max-height: 85vh;
   overflow: hidden;
+  display: flex;
+  flex-direction: column;
 }
 
 .shortcuts-search-bar {

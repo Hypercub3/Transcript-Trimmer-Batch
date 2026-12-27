@@ -1,17 +1,35 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Check, Copy, Terminal, X } from 'lucide-react';
-import { BatchJobConfig } from '@shared/types';
+import { BatchJobConfig, VadPreset } from '@shared/types';
 import { buildCliCommandPreview } from '@shared/timelineEngine';
 
 interface CliModalProps {
   config: BatchJobConfig;
   sampleInputPath: string;
+  customPresets?: VadPreset[];
   onClose: () => void;
 }
 
-export const CliModal: React.FC<CliModalProps> = ({ config, sampleInputPath, onClose }) => {
+export const CliModal: React.FC<CliModalProps> = ({
+  config,
+  sampleInputPath,
+  customPresets = [],
+  onClose,
+}) => {
   const [copied, setCopied] = useState(false);
-  const command = buildCliCommandPreview(config, sampleInputPath);
+  const command = buildCliCommandPreview(config, sampleInputPath, customPresets);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [onClose]);
 
   const handleCopy = async () => {
     try {

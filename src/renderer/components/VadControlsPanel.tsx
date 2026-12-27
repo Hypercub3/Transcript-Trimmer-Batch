@@ -3,10 +3,11 @@ import { ArrowUpRight, Link2, RotateCcw, Save, Sliders, Trash2, Unlink2 } from '
 import {
   BUILTIN_VAD_PRESETS,
   DEFAULT_VAD_CONFIG,
+  VAD_SLIDER_SPECS,
   VadConfig,
   VadPreset,
 } from '@shared/types';
-import { formatClockTime } from '@shared/timelineEngine';
+import { formatClockTime, vadConfigsEqual } from '@shared/timelineEngine';
 
 interface VadControlsPanelProps {
   config: VadConfig;
@@ -23,105 +24,6 @@ interface VadControlsPanelProps {
   onSavePreset: (name: string, config: VadConfig) => void;
   onDeletePreset: (id: string) => void;
   onClearOverrides: () => void;
-}
-
-interface SliderSpec {
-  key: keyof Omit<VadConfig, 'useTranscriptWordGaps'>;
-  label: string;
-  hint: string;
-  min: number;
-  max: number;
-  step: number;
-  format: (v: number) => string;
-}
-
-const SLIDERS: SliderSpec[] = [
-  {
-    key: 'startThreshold',
-    label: 'Speech Start Threshold',
-    hint: 'Silero probability required to start a speech segment',
-    min: 0.05,
-    max: 0.95,
-    step: 0.01,
-    format: (v) => `${Math.round(v * 100)}%`,
-  },
-  {
-    key: 'endThreshold',
-    label: 'Speech End Threshold',
-    hint: 'Hysteresis floor below which speech ends (keeps soft endings)',
-    min: 0.05,
-    max: 0.95,
-    step: 0.01,
-    format: (v) => `${Math.round(v * 100)}%`,
-  },
-  {
-    key: 'minSilenceMs',
-    label: 'Min Silence to Trim',
-    hint: 'How long a pause must last before it gets cut',
-    min: 50,
-    max: 4000,
-    step: 25,
-    format: (v) => `${v} ms`,
-  },
-  {
-    key: 'minSpeechMs',
-    label: 'Min Speech Duration',
-    hint: 'Ignore brief non-speech blips/clicks shorter than this',
-    min: 30,
-    max: 1500,
-    step: 10,
-    format: (v) => `${v} ms`,
-  },
-  {
-    key: 'prePadMs',
-    label: 'Pre-Speech Pad',
-    hint: 'Buffer kept before speech onset so first consonants stay crisp',
-    min: 0,
-    max: 800,
-    step: 10,
-    format: (v) => `${v} ms`,
-  },
-  {
-    key: 'postPadMs',
-    label: 'Post-Speech Pad',
-    hint: 'Buffer kept after speech ends so trailing syllables ring out',
-    min: 0,
-    max: 800,
-    step: 10,
-    format: (v) => `${v} ms`,
-  },
-  {
-    key: 'mergeGapMs',
-    label: 'Merge Gap Threshold',
-    hint: 'Merge neighboring kept regions separated by less than this',
-    min: 0,
-    max: 1500,
-    step: 10,
-    format: (v) => `${v} ms`,
-  },
-  {
-    key: 'crossfadeMs',
-    label: 'Splice Crossfade',
-    hint: 'Smooth audio crossfade at every cut point to avoid clicks',
-    min: 0,
-    max: 120,
-    step: 1,
-    format: (v) => `${v} ms`,
-  },
-];
-
-function configsEqual(a: VadConfig, b: VadConfig): boolean {
-  return (
-    a.startThreshold === b.startThreshold &&
-    a.endThreshold === b.endThreshold &&
-    a.minSilenceMs === b.minSilenceMs &&
-    a.minSpeechMs === b.minSpeechMs &&
-    a.prePadMs === b.prePadMs &&
-    a.postPadMs === b.postPadMs &&
-    a.mergeGapMs === b.mergeGapMs &&
-    a.crossfadeMs === b.crossfadeMs &&
-    a.useTranscriptWordGaps === b.useTranscriptWordGaps
-  );
 }
 
 export const VadControlsPanel: React.FC<VadControlsPanelProps> = ({
@@ -141,7 +43,7 @@ export const VadControlsPanel: React.FC<VadControlsPanelProps> = ({
   onClearOverrides,
 }) => {
   const allPresets = [...BUILTIN_VAD_PRESETS, ...customPresets];
-  const matchedPreset = allPresets.find((p) => configsEqual(p.config, config));
+  const matchedPreset = allPresets.find((p) => vadConfigsEqual(p.config, config));
   const [selectedPresetId, setSelectedPresetId] = useState<string>(
     matchedPreset?.id ?? 'custom'
   );
@@ -149,7 +51,7 @@ export const VadControlsPanel: React.FC<VadControlsPanelProps> = ({
   const [presetName, setPresetName] = useState('');
 
   useEffect(() => {
-    const match = allPresets.find((p) => configsEqual(p.config, config));
+    const match = allPresets.find((p) => vadConfigsEqual(p.config, config));
     setSelectedPresetId(match?.id ?? 'custom');
   }, [config, customPresets]);
 
@@ -198,14 +100,16 @@ export const VadControlsPanel: React.FC<VadControlsPanelProps> = ({
         </span>
         <button
           className="btn btn-ghost btn-sm"
-          title="Reset VAD sliders to Natural defaults"
+          disabled={vadConfigsEqual(config, DEFAULT_VAD_CONFIG)}
+          title="Load Natural Conversation preset (pins Custom VAD if Batch differs)"
           onClick={() => {
+            if (vadConfigsEqual(config, DEFAULT_VAD_CONFIG)) return;
             setSelectedPresetId('preset-natural');
             onChange({ ...DEFAULT_VAD_CONFIG });
           }}
         >
           <RotateCcw size={12} />
-          Defaults
+          Natural
         </button>
       </div>
 
@@ -325,7 +229,7 @@ export const VadControlsPanel: React.FC<VadControlsPanelProps> = ({
         </div>
 
         {/* All granular sliders */}
-        {SLIDERS.map((s) => {
+        {VAD_SLIDER_SPECS.map((s) => {
           const val = config[s.key];
           return (
             <div key={s.key} className="slider-control">

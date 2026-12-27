@@ -45,7 +45,6 @@ import { WaveformCanvas, WaveformCanvasHandle } from './WaveformCanvas';
 import { VadControlsPanel } from './VadControlsPanel';
 import { TranscriptWorkspace, TranscriptWorkspaceHandle } from './TranscriptWorkspace';
 import { ExportModal } from './ExportModal';
-import { ShortcutsModal } from './ShortcutsModal';
 
 interface EditSnapshot {
   vadConfig: VadConfig;
@@ -64,6 +63,7 @@ interface FileEditorViewProps {
   session: EditorSessionPayload;
   queueIndex: number;
   queueTotal: number;
+  isQueueFiltered?: boolean;
   batchVadConfig: VadConfig;
   batchTranscribeOptions: TranscribeOptions;
   singleExportPrefs: SingleExportPreferences;
@@ -74,6 +74,9 @@ interface FileEditorViewProps {
   modelsWarning: string | null;
   onRefreshModels: () => void;
   onOpenSettings: () => void;
+  onOpenShortcuts: () => void;
+  isSettingsOpen: boolean;
+  isShortcutsOpen: boolean;
   onToggleTheme: () => void;
   onSavePreset: (name: string, config: VadConfig) => Promise<void>;
   onDeletePreset: (id: string) => Promise<void>;
@@ -88,6 +91,7 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
   session,
   queueIndex,
   queueTotal,
+  isQueueFiltered = false,
   batchVadConfig,
   batchTranscribeOptions,
   singleExportPrefs,
@@ -98,6 +102,9 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
   modelsWarning,
   onRefreshModels,
   onOpenSettings,
+  onOpenShortcuts,
+  isSettingsOpen,
+  isShortcutsOpen,
   onToggleTheme,
   onSavePreset,
   onDeletePreset,
@@ -149,7 +156,7 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
   const [showVadCurve, setShowVadCurve] = useState(true);
   const [rangeSelection, setRangeSelection] = useState<TimeInterval | null>(null);
 
-  // Transcribe / Export / Shortcuts modal state
+  // Transcribe / Export modal state
   const [transcribing, setTranscribing] = useState(false);
   const [transcribeProgress, setTranscribeProgress] = useState<TranscribeProgress | null>(null);
   const [showExportModal, setShowExportModal] = useState(false);
@@ -157,8 +164,6 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
   const [exportProgress, setExportProgress] = useState<ExportProgress | null>(null);
   const [exportResult, setExportResult] = useState<ExportResult | null>(null);
   const [exportError, setExportError] = useState<string | null>(null);
-  const [showShortcutsModal, setShowShortcutsModal] = useState(false);
-  const [shortcutsQuery, setShortcutsQuery] = useState('');
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const waveformRef = useRef<WaveformCanvasHandle | null>(null);
@@ -166,8 +171,23 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
   const vadCommitTimerRef = useRef<number | null>(null);
   const pendingVadStartRef = useRef<{ vadConfig: VadConfig; hasCustomVad: boolean } | null>(null);
 
+  // Clean up any pending VAD undo commit timer on unmount
+  useEffect(() => {
+    return () => {
+      if (vadCommitTimerRef.current) {
+        window.clearTimeout(vadCommitTimerRef.current);
+        vadCommitTimerRef.current = null;
+      }
+    };
+  }, []);
+
   // Reset editor state cleanly when switching queue item (Prev / Next)
   useEffect(() => {
+    if (vadCommitTimerRef.current) {
+      window.clearTimeout(vadCommitTimerRef.current);
+      vadCommitTimerRef.current = null;
+    }
+    pendingVadStartRef.current = null;
     if (audioRef.current) {
       audioRef.current.pause();
       audioRef.current.currentTime = 0;
@@ -190,6 +210,9 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
     setRedoStack([]);
     setSelectedWordIds(new Set());
     setRangeSelection(null);
+    setExportResult(null);
+    setExportError(null);
+    setExportProgress(null);
     setDirty(false);
   }, [session.itemId]);
 
@@ -279,12 +302,23 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
 
   const flushAndRun = useCallback(
     async (action: () => void) => {
+      if (vadCommitTimerRef.current) {
+        window.clearTimeout(vadCommitTimerRef.current);
+        vadCommitTimerRef.current = null;
+      }
+      pendingVadStartRef.current = null;
+      if (transcribing) {
+        await window.batchApi.cancelEditorTranscribe().catch(() => {});
+      }
+      if (exporting) {
+        await window.batchApi.cancelEditorExport().catch(() => {});
+      }
       if (audioRef.current) audioRef.current.pause();
       setIsPlaying(false);
       await onPersistState(latestPatchRef.current).catch(() => {});
       action();
     },
-    [onPersistState]
+    [exporting, onPersistState, transcribing]
   );
 
   // Undo / Redo
@@ -540,7 +574,12 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
       });
       showToast(`Transcribed ${result.words.length} words (cached for batch export).`);
     } catch (err) {
-      showToast(err instanceof Error ? err.message : String(err), true);
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/cancel/i.test(msg) || (err instanceof Error && err.name === 'AbortError')) {
+        showToast('Transcription cancelled.');
+      } else {
+        showToast(msg, true);
+      }
     } finally {
       setTranscribing(false);
       setTranscribeProgress(null);
@@ -554,6 +593,10 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
     buildSavePatch,
     showToast,
   ]);
+
+  const handleCancelTranscribe = useCallback(() => {
+    window.batchApi.cancelEditorTranscribe().catch(() => {});
+  }, []);
 
   // Save .ttrim project directly from editor
   const handleSaveProject = useCallback(async () => {
@@ -627,13 +670,23 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
         });
         setExportResult(res);
       } catch (err) {
-        setExportError(err instanceof Error ? err.message : String(err));
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/cancel/i.test(msg) || (err instanceof Error && err.name === 'AbortError')) {
+          setExportError(null);
+          showToast('Export cancelled.');
+        } else {
+          setExportError(msg);
+        }
       } finally {
         setExporting(false);
       }
     },
-    [session.media.fileName, session.sourceFilePath, keptIntervals, effectiveTranscript]
+    [session.media.fileName, session.sourceFilePath, keptIntervals, effectiveTranscript, showToast]
   );
+
+  const handleCancelExport = useCallback(() => {
+    window.batchApi.cancelEditorExport().catch(() => {});
+  }, []);
 
   // Playback engine (60fps skip-cuts)
   const keptRef = useRef(keptIntervals);
@@ -743,6 +796,18 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
 
   // Native Electron menu actions while editor is open
   useEffect(() => {
+    const isActiveElementTextEntry = (): boolean => {
+      const el = document.activeElement as HTMLElement | null;
+      if (!el) return false;
+      if (el.isContentEditable) return true;
+      if (el.tagName === 'TEXTAREA') return true;
+      if (el.tagName === 'INPUT') {
+        const t = ((el as HTMLInputElement).type || 'text').toLowerCase();
+        return t !== 'checkbox' && t !== 'radio' && t !== 'button' && t !== 'submit' && t !== 'range';
+      }
+      return false;
+    };
+
     return window.batchApi.onMenuAction((action) => {
       switch (action) {
         case 'save-project':
@@ -754,13 +819,19 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
           setShowExportModal(true);
           break;
         case 'undo':
-          handleUndo();
+          if (!isSettingsOpen && !isShortcutsOpen && !showExportModal && !isActiveElementTextEntry()) {
+            handleUndo();
+          }
           break;
         case 'redo':
-          handleRedo();
+          if (!isSettingsOpen && !isShortcutsOpen && !showExportModal && !isActiveElementTextEntry()) {
+            handleRedo();
+          }
           break;
         case 'find':
-          searchInputRef.current?.focus();
+          if (!isSettingsOpen && !isShortcutsOpen && !showExportModal) {
+            searchInputRef.current?.focus();
+          }
           break;
         case 'transcribe':
           if (!transcribing) {
@@ -777,9 +848,6 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
         case 'view-diff':
           setViewMode('diff');
           break;
-        case 'shortcuts':
-          setShowShortcutsModal((v) => !v);
-          break;
       }
     });
   }, [
@@ -790,6 +858,9 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
     settings.hasApiKey,
     onOpenSettings,
     handleStartTranscribe,
+    isSettingsOpen,
+    isShortcutsOpen,
+    showExportModal,
   ]);
 
   // Complete keyboard shortcuts parity with single-file Transcript Trimmer
@@ -812,12 +883,9 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
       const target = e.target as HTMLElement | null;
       const hasCtrlOrMeta = e.ctrlKey || e.metaKey;
 
+      if (isSettingsOpen || isShortcutsOpen) return;
+
       if (e.key === 'Escape') {
-        if (showShortcutsModal) {
-          e.preventDefault();
-          setShowShortcutsModal(false);
-          return;
-        }
         if (showExportModal) {
           if (!exporting) {
             e.preventDefault();
@@ -844,14 +912,35 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
         return;
       }
 
-      if (showShortcutsModal || showExportModal) return;
+      if (showExportModal) return;
 
       const inTextEntry = isTextEntryElement(target);
 
-      if (hasCtrlOrMeta && e.shiftKey && !e.altKey && e.key.toLowerCase() === 'z' && !inTextEntry) {
-        e.preventDefault();
-        handleRedo();
-        return;
+      if (hasCtrlOrMeta && !e.altKey) {
+        const lower = e.key.toLowerCase();
+        if (lower === 'f' && !e.shiftKey) {
+          e.preventDefault();
+          searchInputRef.current?.focus();
+          searchInputRef.current?.select();
+          return;
+        }
+        if (!inTextEntry) {
+          if (lower === 'z' && e.shiftKey) {
+            e.preventDefault();
+            handleRedo();
+            return;
+          }
+          if (lower === 'z' && !e.shiftKey) {
+            e.preventDefault();
+            handleUndo();
+            return;
+          }
+          if (lower === 'y' && !e.shiftKey) {
+            e.preventDefault();
+            handleRedo();
+            return;
+          }
+        }
       }
 
       if (inTextEntry) return;
@@ -870,7 +959,7 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
 
       if (!hasCtrlOrMeta && !e.altKey && e.key === '?') {
         e.preventDefault();
-        setShowShortcutsModal(true);
+        onOpenShortcuts();
         return;
       }
 
@@ -892,7 +981,16 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
         return;
       }
 
-      if (e.altKey) return;
+      if (e.altKey) {
+        if (e.key === 'PageUp' && queueIndex > 0) {
+          e.preventDefault();
+          void flushAndRun(() => onNavigateQueue(-1));
+        } else if (e.key === 'PageDown' && queueIndex < queueTotal - 1) {
+          e.preventDefault();
+          void flushAndRun(() => onNavigateQueue(1));
+        }
+        return;
+      }
 
       if (keyLower === 'j' && !e.shiftKey) {
         e.preventDefault();
@@ -1042,7 +1140,8 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
     selectedWordIds,
     rangeSelection,
     effectiveTranscript,
-    showShortcutsModal,
+    isSettingsOpen,
+    isShortcutsOpen,
     showExportModal,
     exporting,
     showFillerDrawer,
@@ -1054,7 +1153,13 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
     handleSeek,
     handleVolumeChange,
     handleStepPlaybackRate,
+    handleUndo,
     handleRedo,
+    onOpenShortcuts,
+    queueIndex,
+    queueTotal,
+    flushAndRun,
+    onNavigateQueue,
   ]);
 
   const savedPercent =
@@ -1087,18 +1192,26 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
             <button
               className="btn btn-icon"
               disabled={queueIndex <= 0}
-              title="Previous file in queue"
+              title="Previous file in queue (Alt+PageUp)"
               onClick={() => flushAndRun(() => onNavigateQueue(-1))}
             >
               <ChevronLeft size={15} />
             </button>
-            <span className="queue-pos-label mono">
+            <span
+              className="queue-pos-label mono"
+              title={
+                isQueueFiltered
+                  ? 'Navigating filtered queue items (clear filter in Queue view to step through all files)'
+                  : 'Position in current queue sort order'
+              }
+            >
               {queueIndex + 1} / {queueTotal}
+              {isQueueFiltered ? ' (filtered)' : ''}
             </span>
             <button
               className="btn btn-icon"
               disabled={queueIndex >= queueTotal - 1}
-              title="Next file in queue"
+              title="Next file in queue (Alt+PageDown)"
               onClick={() => flushAndRun(() => onNavigateQueue(1))}
             >
               <ChevronRight size={15} />
@@ -1141,7 +1254,7 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
           <button
             className="btn btn-icon"
             title="Keyboard Shortcuts (? or Ctrl+/)"
-            onClick={() => setShowShortcutsModal(true)}
+            onClick={onOpenShortcuts}
           >
             <Keyboard size={14} />
           </button>
@@ -1207,6 +1320,7 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
 
           <TranscriptWorkspace
             ref={transcriptRef}
+            sessionKey={session.itemId}
             transcript={effectiveTranscript}
             keptIntervals={keptIntervals}
             duration={duration}
@@ -1234,6 +1348,7 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
             onTranscribeOptionsChange={setTranscribeOptions}
             onRefreshModels={onRefreshModels}
             onStartTranscribe={handleStartTranscribe}
+            onCancelTranscribe={handleCancelTranscribe}
             onOpenSettings={onOpenSettings}
             onSeek={handleSeek}
             onCutWords={handleCutWords}
@@ -1254,9 +1369,9 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
         <ExportModal
           fileName={session.media.fileName}
           initialPreferences={singleExportPrefs}
+          defaultCrossfadeMs={vadConfig.crossfadeMs}
           hasTranscript={Boolean(effectiveTranscript && effectiveTranscript.words.length > 0)}
-          keptSegmentCount={keptIntervals.length}
-          trimmedDuration={trimmedDuration}
+          keptIntervals={keptIntervals}
           exporting={exporting}
           progress={exportProgress}
           result={exportResult}
@@ -1264,15 +1379,12 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
           onClose={() => setShowExportModal(false)}
           onPreferencesChange={onSaveSingleExportPrefs}
           onStartExport={handleStartExport}
-          onShowInFolder={(p) => window.batchApi.showInFolder(p)}
-        />
-      )}
-
-      {showShortcutsModal && (
-        <ShortcutsModal
-          query={shortcutsQuery}
-          onQueryChange={setShortcutsQuery}
-          onClose={() => setShowShortcutsModal(false)}
+          onCancelExport={handleCancelExport}
+          onShowInFolder={(p) => {
+            window.batchApi.showInFolder(p).then((res) => {
+              if (!res.opened && res.error) showToast(res.error, true);
+            });
+          }}
         />
       )}
     </div>

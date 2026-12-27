@@ -465,6 +465,111 @@ export const DEFAULT_FILLER_WORDS = [
   'umm',
 ];
 
+export interface SttLanguageOption {
+  code: string;
+  label: string;
+}
+
+export const SUPPORTED_STT_LANGUAGES: readonly SttLanguageOption[] = [
+  { code: 'auto', label: 'Auto-detect' },
+  { code: 'en', label: 'English (en)' },
+  { code: 'es', label: 'Spanish (es)' },
+  { code: 'fr', label: 'French (fr)' },
+  { code: 'de', label: 'German (de)' },
+  { code: 'pt', label: 'Portuguese (pt)' },
+  { code: 'it', label: 'Italian (it)' },
+  { code: 'nl', label: 'Dutch (nl)' },
+  { code: 'ja', label: 'Japanese (ja)' },
+  { code: 'ko', label: 'Korean (ko)' },
+  { code: 'zh', label: 'Chinese (zh)' },
+  { code: 'hi', label: 'Hindi (hi)' },
+];
+
+export interface VadSliderSpec {
+  key: keyof Omit<VadConfig, 'useTranscriptWordGaps'>;
+  label: string;
+  hint: string;
+  min: number;
+  max: number;
+  step: number;
+  format: (v: number) => string;
+}
+
+export const VAD_SLIDER_SPECS: readonly VadSliderSpec[] = [
+  {
+    key: 'startThreshold',
+    label: 'Speech Start Threshold',
+    hint: 'Silero probability required to start a speech segment',
+    min: 0.05,
+    max: 0.95,
+    step: 0.01,
+    format: (v) => `${Math.round(v * 100)}%`,
+  },
+  {
+    key: 'endThreshold',
+    label: 'Speech End Threshold',
+    hint: 'Hysteresis floor below which speech ends (keeps soft endings)',
+    min: 0.05,
+    max: 0.95,
+    step: 0.01,
+    format: (v) => `${Math.round(v * 100)}%`,
+  },
+  {
+    key: 'minSilenceMs',
+    label: 'Min Silence to Trim',
+    hint: 'How long a pause must last before it gets cut',
+    min: 50,
+    max: 4000,
+    step: 25,
+    format: (v) => `${v} ms`,
+  },
+  {
+    key: 'minSpeechMs',
+    label: 'Min Speech Duration',
+    hint: 'Ignore brief non-speech blips/clicks shorter than this',
+    min: 30,
+    max: 1500,
+    step: 10,
+    format: (v) => `${v} ms`,
+  },
+  {
+    key: 'prePadMs',
+    label: 'Pre-Speech Pad',
+    hint: 'Buffer kept before speech onset so first consonants stay crisp',
+    min: 0,
+    max: 800,
+    step: 10,
+    format: (v) => `${v} ms`,
+  },
+  {
+    key: 'postPadMs',
+    label: 'Post-Speech Pad',
+    hint: 'Buffer kept after speech ends so trailing syllables ring out',
+    min: 0,
+    max: 800,
+    step: 10,
+    format: (v) => `${v} ms`,
+  },
+  {
+    key: 'mergeGapMs',
+    label: 'Merge Gap Threshold',
+    hint: 'Merge neighboring kept regions separated by less than this',
+    min: 0,
+    max: 1500,
+    step: 10,
+    format: (v) => `${v} ms`,
+  },
+  {
+    key: 'crossfadeMs',
+    label: 'Splice Crossfade',
+    hint: 'Smooth audio crossfade at every cut point to avoid clicks',
+    min: 0,
+    max: 120,
+    step: 1,
+    format: (v) => `${v} ms`,
+  },
+];
+
 export const DEFAULT_BATCH_CONFIG: BatchJobConfig = {
   workflowMode: 'trim-export',
   vadPresetId: 'preset-natural',

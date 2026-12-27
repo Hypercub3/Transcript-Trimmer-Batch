@@ -1,20 +1,21 @@
-import React, { useEffect, useState } from 'react';
-import { CheckCircle2, Download, FolderOpen, X } from 'lucide-react';
+import React, { useMemo, useState } from 'react';
+import { CheckCircle2, Download, FolderOpen, Square, X } from 'lucide-react';
 import {
   AudioExportFormat,
   ExportOptions,
   ExportProgress,
   ExportResult,
   SingleExportPreferences,
+  TimeInterval,
 } from '@shared/types';
-import { formatClockTime } from '@shared/timelineEngine';
+import { computeTrimmedDuration, formatClockTime } from '@shared/timelineEngine';
 
 interface ExportModalProps {
   fileName: string;
   initialPreferences: SingleExportPreferences;
+  defaultCrossfadeMs: number;
   hasTranscript: boolean;
-  keptSegmentCount: number;
-  trimmedDuration: number;
+  keptIntervals: TimeInterval[];
   exporting: boolean;
   progress: ExportProgress | null;
   result: ExportResult | null;
@@ -22,15 +23,16 @@ interface ExportModalProps {
   onClose: () => void;
   onPreferencesChange?: (prefs: SingleExportPreferences) => void;
   onStartExport: (options: Omit<ExportOptions, 'outputPath'>) => void;
+  onCancelExport?: () => void;
   onShowInFolder: (filePath: string) => void;
 }
 
 export const ExportModal: React.FC<ExportModalProps> = ({
   fileName,
   initialPreferences,
+  defaultCrossfadeMs,
   hasTranscript,
-  keptSegmentCount,
-  trimmedDuration,
+  keptIntervals,
   exporting,
   progress,
   result,
@@ -38,11 +40,12 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   onClose,
   onPreferencesChange,
   onStartExport,
+  onCancelExport,
   onShowInFolder,
 }) => {
   const [format, setFormat] = useState<AudioExportFormat>(initialPreferences.format);
   const [bitrateKbps, setBitrateKbps] = useState(initialPreferences.bitrateKbps);
-  const [crossfadeMs, setCrossfadeMs] = useState(initialPreferences.crossfadeMs);
+  const [crossfadeMs, setCrossfadeMs] = useState(defaultCrossfadeMs);
   const [normalizeLoudness, setNormalizeLoudness] = useState(initialPreferences.normalizeLoudness);
   const [targetLufs, setTargetLufs] = useState(initialPreferences.targetLufs);
   const [exportTxt, setExportTxt] = useState(initialPreferences.exportTranscripts.txt);
@@ -50,32 +53,11 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   const [exportVtt, setExportVtt] = useState(initialPreferences.exportTranscripts.vtt);
   const [exportJson, setExportJson] = useState(initialPreferences.exportTranscripts.json);
 
-  useEffect(() => {
-    onPreferencesChange?.({
-      format,
-      bitrateKbps,
-      crossfadeMs,
-      normalizeLoudness,
-      targetLufs,
-      exportTranscripts: {
-        txt: exportTxt,
-        srt: exportSrt,
-        vtt: exportVtt,
-        json: exportJson,
-      },
-    });
-  }, [
-    format,
-    bitrateKbps,
-    crossfadeMs,
-    normalizeLoudness,
-    targetLufs,
-    exportTxt,
-    exportSrt,
-    exportVtt,
-    exportJson,
-    onPreferencesChange,
-  ]);
+  const keptSegmentCount = keptIntervals.length;
+  const liveTrimmedDuration = useMemo(
+    () => computeTrimmedDuration(keptIntervals, crossfadeMs / 1000),
+    [keptIntervals, crossfadeMs]
+  );
 
   const isLossy = format === 'mp3' || format === 'm4a' || format === 'ogg';
 
@@ -103,7 +85,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
             <div className="stat-item">
               <span className="stat-label">Output Length</span>
               <span className="stat-val" style={{ color: 'var(--kept)' }}>
-                {formatClockTime(trimmedDuration)} ({keptSegmentCount} clips)
+                {formatClockTime(liveTrimmedDuration)} ({keptSegmentCount} clips)
               </span>
             </div>
           </div>
@@ -307,13 +289,33 @@ export const ExportModal: React.FC<ExportModalProps> = ({
         </div>
 
         <div className="modal-footer">
-          <button className="btn" disabled={exporting} onClick={onClose}>
-            Close
-          </button>
+          {exporting && onCancelExport ? (
+            <button className="btn btn-danger" onClick={onCancelExport}>
+              <Square size={12} />
+              Cancel Export
+            </button>
+          ) : (
+            <button className="btn" disabled={exporting} onClick={onClose}>
+              Close
+            </button>
+          )}
           <button
             className="btn btn-primary"
             disabled={exporting || keptSegmentCount === 0}
-            onClick={() =>
+            onClick={() => {
+              onPreferencesChange?.({
+                format,
+                bitrateKbps,
+                crossfadeMs,
+                normalizeLoudness,
+                targetLufs,
+                exportTranscripts: {
+                  txt: exportTxt,
+                  srt: exportSrt,
+                  vtt: exportVtt,
+                  json: exportJson,
+                },
+              });
               onStartExport({
                 format,
                 bitrateKbps: isLossy ? bitrateKbps : undefined,
@@ -326,8 +328,8 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                   vtt: hasTranscript && exportVtt,
                   json: hasTranscript && exportJson,
                 },
-              })
-            }
+              });
+            }}
           >
             <Download size={14} />
             {exporting ? 'Exporting...' : 'Choose Location & Export'}

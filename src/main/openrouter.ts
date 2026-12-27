@@ -462,9 +462,17 @@ function isRetryableStatus(status: number): boolean {
 
 function parseRetryAfterMs(header: string | null): number | undefined {
   if (!header) return undefined;
-  const sec = Number(header);
+  const trimmed = header.trim();
+  const sec = Number(trimmed);
   if (Number.isFinite(sec) && sec > 0) {
     return Math.min(60000, sec * 1000);
+  }
+  const parsedDate = Date.parse(trimmed);
+  if (Number.isFinite(parsedDate)) {
+    const delta = parsedDate - Date.now();
+    if (delta > 0) {
+      return Math.min(60000, delta);
+    }
   }
   return undefined;
 }

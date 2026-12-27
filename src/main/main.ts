@@ -18,9 +18,9 @@ import {
   VadAnalysisData,
   VadConfig,
 } from '../shared/types';
-import { BatchRunner, scanInputPaths, writeTranscriptOutputs } from './batchRunner';
+import { BatchRunner, scanInputPathsWithStates, writeTranscriptOutputs } from './batchRunner';
 import { parseBatchCliArgs, runHeadlessBatchCli } from './cli';
-import { exportTrimmedAudio } from './ffmpeg';
+import { exportTrimmedAudio, prunePlaybackCache } from './ffmpeg';
 import { listOpenRouterSttModels, transcribeWithOpenRouter } from './openrouter';
 import { configurePortablePaths } from './portable';
 import {
@@ -59,6 +59,8 @@ protocol.registerSchemesAsPrivileged([
 
 let mainWindow: BrowserWindow | null = null;
 let batchRunner: BatchRunner | null = null;
+let activeEditorTranscribeAbort: AbortController | null = null;
+let activeEditorExportAbort: AbortController | null = null;
 const mediaTokenMap = new Map<string, string>();
 
 const rawArgv = process.argv.slice(1);
@@ -137,17 +139,37 @@ function buildAppMenu(): void {
     {
       label: 'Edit',
       submenu: [
-        { label: 'Undo', accelerator: 'CmdOrCtrl+Z', click: () => sendMenuAction('undo') },
-        { label: 'Redo', accelerator: 'CmdOrCtrl+Y', click: () => sendMenuAction('redo') },
+        {
+          label: 'Undo',
+          accelerator: 'CmdOrCtrl+Z',
+          registerAccelerator: false,
+          click: () => sendMenuAction('undo'),
+        },
+        {
+          label: 'Redo',
+          accelerator: 'CmdOrCtrl+Y',
+          registerAccelerator: false,
+          click: () => sendMenuAction('redo'),
+        },
         { type: 'separator' },
-        { label: 'Find in Transcript', accelerator: 'CmdOrCtrl+F', click: () => sendMenuAction('find') },
+        { role: 'cut' },
+        { role: 'copy' },
+        { role: 'paste' },
+        { role: 'selectAll' },
+        { type: 'separator' },
+        {
+          label: 'Find in Transcript',
+          accelerator: 'CmdOrCtrl+F',
+          registerAccelerator: false,
+          click: () => sendMenuAction('find'),
+        },
         { label: 'Transcribe Active File with OpenRouter', accelerator: 'CmdOrCtrl+T', click: () => sendMenuAction('transcribe') },
       ],
     },
     {
       label: 'Batch',
       submenu: [
-        { label: 'Start / Resume Batch', accelerator: 'CmdOrCtrl+R', click: () => sendMenuAction('run-batch') },
+        { label: 'Start / Resume Batch', accelerator: 'CmdOrCtrl+Enter', click: () => sendMenuAction('run-batch') },
         { label: 'Transcribe All Selected', click: () => sendMenuAction('transcribe-all') },
         { label: 'Show CLI Equivalent...', accelerator: 'CmdOrCtrl+Shift+C', click: () => sendMenuAction('show-cli') },
       ],
@@ -161,7 +183,7 @@ function buildAppMenu(): void {
         { type: 'separator' },
         { label: 'Toggle Theme', accelerator: 'CmdOrCtrl+Shift+L', click: () => sendMenuAction('toggle-theme') },
         { type: 'separator' },
-        { role: 'reload' },
+        ...(process.env.VITE_DEV_SERVER_URL ? [{ role: 'reload' as const }] : []),
         { role: 'toggleDevTools' },
       ],
     },
@@ -225,8 +247,8 @@ function createWindow(): void {
         }
         const runner = getOrCreateRunner();
         const existing = new Set(runner.getSnapshot().items.map((i) => i.filePath));
-        const items = await scanInputPaths(startupPaths, existing);
-        runner.addItems(items);
+        const scanned = await scanInputPathsWithStates(startupPaths, existing);
+        runner.addItems(scanned.items, scanned.initialWorkStates);
       } catch {
         // ignore startup scan errors
       }
@@ -315,6 +337,7 @@ app.whenReady().then(async () => {
   buildAppMenu();
   registerIpcHandlers();
   createWindow();
+  prunePlaybackCache().catch(() => {});
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
@@ -322,9 +345,12 @@ app.whenReady().then(async () => {
 });
 
 app.on('before-quit', async () => {
+  activeEditorTranscribeAbort?.abort();
+  activeEditorExportAbort?.abort();
   if (batchRunner) {
     await batchRunner.destroy();
   }
+  await prunePlaybackCache().catch(() => {});
 });
 
 app.on('window-all-closed', () => {
@@ -375,8 +401,8 @@ function registerIpcHandlers(): void {
   ipcMain.handle('batch:addPaths', async (_evt, paths: string[]) => {
     const runner = getOrCreateRunner();
     const existing = new Set(runner.getSnapshot().items.map((i) => i.filePath));
-    const scanned = await scanInputPaths(paths, existing);
-    const added = runner.addItems(scanned);
+    const scanned = await scanInputPathsWithStates(paths, existing);
+    const added = runner.addItems(scanned.items, scanned.initialWorkStates);
     return { addedCount: added.length, snapshot: runner.getSnapshot() };
   });
 
@@ -439,14 +465,17 @@ function registerIpcHandlers(): void {
     return getOrCreateRunner().recomputeInheritedPreviews(batchVadConfig);
   });
 
-  ipcMain.handle('batch:start', async (_evt, config: BatchJobConfig) => {
-    savePersistedSettings({
-      lastModel: config.transcribeOptions.model,
-      lastBatchConfig: config,
-    });
-    const runner = getOrCreateRunner();
-    return runner.start(config);
-  });
+  ipcMain.handle(
+    'batch:start',
+    async (_evt, config: BatchJobConfig, opts?: { rerunCompleted?: boolean }) => {
+      savePersistedSettings({
+        lastModel: config.transcribeOptions.model,
+        lastBatchConfig: config,
+      });
+      const runner = getOrCreateRunner();
+      return runner.start(config, opts);
+    }
+  );
 
   ipcMain.handle('batch:transcribeAll', async (_evt, config: BatchJobConfig) => {
     savePersistedSettings({
@@ -650,16 +679,31 @@ function registerIpcHandlers(): void {
         throw new Error('No OpenRouter API key found. Add it in Settings or set OPENROUTER_API_KEY.');
       }
       savePersistedSettings({ lastModel: params.options.model });
-      return transcribeWithOpenRouter(
-        params.filePath,
-        params.duration,
-        params.vad,
-        params.options,
-        key,
-        (prog) => evt.sender.send('editor:transcribeProgress', prog)
-      );
+      activeEditorTranscribeAbort?.abort();
+      const controller = new AbortController();
+      activeEditorTranscribeAbort = controller;
+      try {
+        return await transcribeWithOpenRouter(
+          params.filePath,
+          params.duration,
+          params.vad,
+          params.options,
+          key,
+          (prog) => evt.sender.send('editor:transcribeProgress', prog),
+          { signal: controller.signal }
+        );
+      } finally {
+        if (activeEditorTranscribeAbort === controller) {
+          activeEditorTranscribeAbort = null;
+        }
+      }
     }
   );
+
+  ipcMain.handle('editor:cancelTranscribe', () => {
+    activeEditorTranscribeAbort?.abort();
+    activeEditorTranscribeAbort = null;
+  });
 
   ipcMain.handle('editor:saveProjectDialog', async (_evt, defaultName: string) => {
     const res = await dialog.showSaveDialog(mainWindow!, {
@@ -701,32 +745,47 @@ function registerIpcHandlers(): void {
         transcript: TranscriptData | null;
       }
     ): Promise<ExportResult> => {
-      const trimmedDuration = await exportTrimmedAudio(
-        params.inputPath,
-        params.keptIntervals,
-        params.options,
-        (prog) => evt.sender.send('editor:exportProgress', prog)
-      );
+      activeEditorExportAbort?.abort();
+      const controller = new AbortController();
+      activeEditorExportAbort = controller;
+      try {
+        const trimmedDuration = await exportTrimmedAudio(
+          params.inputPath,
+          params.keptIntervals,
+          params.options,
+          (prog) => evt.sender.send('editor:exportProgress', prog),
+          controller.signal
+        );
 
-      const crossfadeSec = Math.max(0, params.options.crossfadeMs) / 1000;
-      const transcriptPaths =
-        params.transcript && params.transcript.words.length > 0
-          ? await writeTranscriptOutputs(
-              params.options.outputPath,
-              params.transcript,
-              params.keptIntervals,
-              crossfadeSec,
-              params.options.exportTranscripts
-            )
-          : [];
+        const crossfadeSec = Math.max(0, params.options.crossfadeMs) / 1000;
+        const transcriptPaths =
+          params.transcript && params.transcript.words.length > 0
+            ? await writeTranscriptOutputs(
+                params.options.outputPath,
+                params.transcript,
+                params.keptIntervals,
+                crossfadeSec,
+                params.options.exportTranscripts
+              )
+            : [];
 
-      return {
-        audioPath: params.options.outputPath,
-        transcriptPaths,
-        trimmedDuration,
-      };
+        return {
+          audioPath: params.options.outputPath,
+          transcriptPaths,
+          trimmedDuration,
+        };
+      } finally {
+        if (activeEditorExportAbort === controller) {
+          activeEditorExportAbort = null;
+        }
+      }
     }
   );
+
+  ipcMain.handle('editor:cancelExport', () => {
+    activeEditorExportAbort?.abort();
+    activeEditorExportAbort = null;
+  });
 
   ipcMain.handle('openrouter:listModels', async () => {
     const { key } = getStoredApiKey();
@@ -749,14 +808,21 @@ function registerIpcHandlers(): void {
   );
 
   ipcMain.handle('shell:showInFolder', async (_evt, filePath: string) => {
-    if (fs.existsSync(filePath)) {
-      shell.showItemInFolder(filePath);
+    if (!filePath || !fs.existsSync(filePath)) {
+      return { opened: false, error: 'File or folder does not exist yet.' };
     }
+    shell.showItemInFolder(filePath);
+    return { opened: true };
   });
 
   ipcMain.handle('shell:openPath', async (_evt, targetPath: string) => {
-    if (fs.existsSync(targetPath)) {
-      await shell.openPath(targetPath);
+    if (!targetPath || !fs.existsSync(targetPath)) {
+      return {
+        opened: false,
+        error: 'Folder does not exist yet — it will be created when the batch runs.',
+      };
     }
+    const err = await shell.openPath(targetPath);
+    return err ? { opened: false, error: err } : { opened: true };
   });
 }

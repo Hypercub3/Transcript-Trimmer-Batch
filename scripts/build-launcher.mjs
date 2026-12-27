@@ -10,6 +10,7 @@ const iconPath = path.join(rootDir, 'resources', 'icon.ico');
 const iconScript = path.join(rootDir, 'scripts', 'generate-icon.ps1');
 const sourcePath = path.join(rootDir, 'launcher', 'Launcher.cs');
 const outExe = path.join(rootDir, 'Transcript Trimmer Batch.exe');
+const cliExe = path.join(rootDir, 'ttrim-batch.exe');
 
 if (!fs.existsSync(iconPath)) {
   execFileSync(
@@ -42,5 +43,22 @@ execFileSync(
   { stdio: 'inherit', cwd: rootDir }
 );
 
+execFileSync(
+  cscPath,
+  [
+    '/nologo',
+    '/target:exe',
+    '/define:CONSOLE_CLI',
+    '/optimize+',
+    `/win32icon:${iconPath}`,
+    `/out:${cliExe}`,
+    '/r:System.Windows.Forms.dll',
+    sourcePath,
+  ],
+  { stdio: 'inherit', cwd: rootDir }
+);
+
 const stat = fs.statSync(outExe);
+const cliStat = fs.statSync(cliExe);
 console.log(`Built ${outExe} (${stat.size} bytes)`);
+console.log(`Built ${cliExe} (${cliStat.size} bytes)`);

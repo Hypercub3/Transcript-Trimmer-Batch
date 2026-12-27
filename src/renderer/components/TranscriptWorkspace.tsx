@@ -12,6 +12,7 @@ import {
   Scissors,
   Search,
   Sparkles,
+  Square,
   Strikethrough,
   Undo2,
   X,
@@ -19,6 +20,7 @@ import {
 import {
   InlineTimelineItem,
   OpenRouterSttModel,
+  SUPPORTED_STT_LANGUAGES,
   TimeInterval,
   TranscribeOptions,
   TranscribeProgress,
@@ -28,6 +30,7 @@ import {
 } from '@shared/types';
 import {
   buildInlineTimelineItems,
+  findFillerWordIndices,
   getIntervalCutRatio,
   normalizeWordForMatch,
 } from '@shared/timelineEngine';
@@ -37,6 +40,7 @@ export interface TranscriptWorkspaceHandle {
 }
 
 interface TranscriptWorkspaceProps {
+  sessionKey: string;
   transcript: TranscriptData | null;
   keptIntervals: TimeInterval[];
   duration: number;
@@ -64,6 +68,7 @@ interface TranscriptWorkspaceProps {
   onTranscribeOptionsChange: (opts: TranscribeOptions) => void;
   onRefreshModels: () => void;
   onStartTranscribe: () => void;
+  onCancelTranscribe?: () => void;
   onOpenSettings: () => void;
   onSeek: (timeSec: number) => void;
   onCutWords: (words: WordToken[], reason?: 'word' | 'search' | 'filler') => void;
@@ -75,22 +80,8 @@ interface TranscriptWorkspaceProps {
   onRedo: () => void;
 }
 
-const LANGUAGES = [
-  { code: 'auto', label: 'Auto-detect' },
-  { code: 'en', label: 'English (en)' },
-  { code: 'es', label: 'Spanish (es)' },
-  { code: 'fr', label: 'French (fr)' },
-  { code: 'de', label: 'German (de)' },
-  { code: 'pt', label: 'Portuguese (pt)' },
-  { code: 'it', label: 'Italian (it)' },
-  { code: 'nl', label: 'Dutch (nl)' },
-  { code: 'ja', label: 'Japanese (ja)' },
-  { code: 'ko', label: 'Korean (ko)' },
-  { code: 'zh', label: 'Chinese (zh)' },
-  { code: 'hi', label: 'Hindi (hi)' },
-];
-
 export const TranscriptWorkspace = forwardRef<TranscriptWorkspaceHandle, TranscriptWorkspaceProps>(({
+  sessionKey,
   transcript,
   keptIntervals,
   duration,
@@ -118,6 +109,7 @@ export const TranscriptWorkspace = forwardRef<TranscriptWorkspaceHandle, Transcr
   onTranscribeOptionsChange,
   onRefreshModels,
   onStartTranscribe,
+  onCancelTranscribe,
   onOpenSettings,
   onSeek,
   onCutWords,
@@ -133,6 +125,7 @@ export const TranscriptWorkspace = forwardRef<TranscriptWorkspaceHandle, Transcr
   const [fillerInputText, setFillerInputText] = useState(fillerWords.join(', '));
   const [editingWordId, setEditingWordId] = useState<string | null>(null);
   const [editingText, setEditingText] = useState('');
+  const [customLangMode, setCustomLangMode] = useState(false);
 
   const dragAnchorIdxRef = useRef<number | null>(null);
   const isDraggingWordsRef = useRef(false);
@@ -143,6 +136,16 @@ export const TranscriptWorkspace = forwardRef<TranscriptWorkspaceHandle, Transcr
   useEffect(() => {
     setFillerInputText(fillerWords.join(', '));
   }, [fillerWords]);
+
+  // Reset search & inline edit state when switching files in the queue
+  useEffect(() => {
+    setSearchQuery('');
+    setEditingWordId(null);
+    setEditingText('');
+    dragAnchorIdxRef.current = null;
+    isDraggingWordsRef.current = false;
+    lastScrolledWordIdRef.current = null;
+  }, [sessionKey]);
 
   useEffect(() => {
     const onUp = () => {
@@ -188,20 +191,15 @@ export const TranscriptWorkspace = forwardRef<TranscriptWorkspaceHandle, Transcr
     return map;
   }, [words, keptIntervals]);
 
-  // Filler word matching
-  const fillerSet = useMemo(
-    () => new Set(fillerWords.map((f) => f.trim().toLowerCase()).filter(Boolean)),
-    [fillerWords]
-  );
-
-  const fillerWordMatches = useMemo(
-    () =>
-      words.filter((w) => {
-        const norm = normalizeWordForMatch(w.editedText ?? w.text);
-        return fillerSet.has(norm);
-      }),
-    [words, fillerSet]
-  );
+  // Filler word & multi-word phrase matching (shared with Batch mode)
+  const fillerWordMatches = useMemo(() => {
+    const matchedIndices = findFillerWordIndices(words, fillerWords);
+    const out: WordToken[] = [];
+    for (let i = 0; i < words.length; i++) {
+      if (matchedIndices.has(i)) out.push(words[i]);
+    }
+    return out;
+  }, [words, fillerWords]);
 
   const fillerWordIdSet = useMemo(
     () => new Set(fillerWordMatches.map((w) => w.id)),
@@ -219,16 +217,16 @@ export const TranscriptWorkspace = forwardRef<TranscriptWorkspaceHandle, Transcr
   );
 
   const hiddenInCleanCount = useMemo(
-    () => words.filter((w) => wordCutMap.get(w.id) || fillerWordIdSet.has(w.id)).length,
-    [words, wordCutMap, fillerWordIdSet]
+    () => words.filter((w) => Boolean(wordCutMap.get(w.id))).length,
+    [words, wordCutMap]
   );
 
   const trimmedDisplayWords = useMemo(
     () =>
       showDeletedWords
         ? words
-        : words.filter((w) => !wordCutMap.get(w.id) && !fillerWordIdSet.has(w.id)),
-    [showDeletedWords, words, wordCutMap, fillerWordIdSet]
+        : words.filter((w) => !wordCutMap.get(w.id)),
+    [showDeletedWords, words, wordCutMap]
   );
 
   // Active word for karaoke follow-along
@@ -353,7 +351,7 @@ export const TranscriptWorkspace = forwardRef<TranscriptWorkspaceHandle, Transcr
     const display = word.editedText ?? word.text;
     const isActive = activeWordId === word.id;
     const isSelected = selectedWordIds.has(word.id);
-    const isFiller = highlightFillers && fillerSet.has(normalizeWordForMatch(display));
+    const isFiller = highlightFillers && fillerWordIdSet.has(word.id);
     const isSearch = searchMatchIds.has(word.id);
 
     if (editingWordId === word.id) {
@@ -492,7 +490,7 @@ export const TranscriptWorkspace = forwardRef<TranscriptWorkspaceHandle, Transcr
           className={`strikethrough-toggle ${showDeletedWords ? 'active' : ''}`}
           aria-pressed={showDeletedWords}
           onClick={onToggleShowDeletedWords}
-          title="Show or hide all cut words (manual deletes, VAD, and waveform cuts) and filler words (D)"
+          title="Show or hide all cut words (manual deletes, VAD, filler cuts, and waveform cuts) (D)"
         >
           <Strikethrough size={12} />
           <span>{showDeletedWords ? 'Hide cuts' : 'Show cuts'}</span>
@@ -547,19 +545,50 @@ export const TranscriptWorkspace = forwardRef<TranscriptWorkspaceHandle, Transcr
           <select
             className="select"
             style={{ width: 120 }}
-            value={transcribeOptions.language || 'auto'}
-            disabled={transcribing}
-            onChange={(e) =>
-              onTranscribeOptionsChange({ ...transcribeOptions, language: e.target.value })
+            value={
+              customLangMode ||
+              (transcribeOptions.language &&
+                !SUPPORTED_STT_LANGUAGES.some((l) => l.code === transcribeOptions.language))
+                ? '__custom__'
+                : transcribeOptions.language || 'auto'
             }
+            disabled={transcribing}
+            onChange={(e) => {
+              if (e.target.value === '__custom__') {
+                setCustomLangMode(true);
+              } else {
+                setCustomLangMode(false);
+                onTranscribeOptionsChange({ ...transcribeOptions, language: e.target.value });
+              }
+            }}
             title="Spoken language hint"
           >
-            {LANGUAGES.map((l) => (
+            {SUPPORTED_STT_LANGUAGES.map((l) => (
               <option key={l.code} value={l.code}>
                 {l.label}
               </option>
             ))}
+            <option value="__custom__">Custom code...</option>
           </select>
+
+          {(customLangMode ||
+            (transcribeOptions.language &&
+              !SUPPORTED_STT_LANGUAGES.some((l) => l.code === transcribeOptions.language))) && (
+            <input
+              className="input mono"
+              style={{ width: 68 }}
+              placeholder="e.g. ru"
+              disabled={transcribing}
+              value={transcribeOptions.language === 'auto' ? '' : transcribeOptions.language || ''}
+              onChange={(e) =>
+                onTranscribeOptionsChange({
+                  ...transcribeOptions,
+                  language: e.target.value.trim().toLowerCase() || 'auto',
+                })
+              }
+              title="Custom ISO-639-1 language code (e.g. ru, uk, ar, pl)"
+            />
+          )}
 
           <label
             style={{
@@ -620,11 +649,19 @@ export const TranscriptWorkspace = forwardRef<TranscriptWorkspaceHandle, Transcr
             gap: 5,
           }}
         >
-          <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, fontSize: 12 }}>
             <span>{transcribeProgress.message}</span>
-            <span>
-              Chunk {transcribeProgress.chunkIndex}/{transcribeProgress.totalChunks} ({transcribeProgress.percent}%)
-            </span>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <span>
+                Chunk {transcribeProgress.chunkIndex}/{transcribeProgress.totalChunks} ({transcribeProgress.percent}%)
+              </span>
+              {onCancelTranscribe && (
+                <button className="btn btn-danger btn-sm" onClick={onCancelTranscribe}>
+                  <Square size={11} />
+                  Cancel
+                </button>
+              )}
+            </div>
           </div>
           <div className="progress-bar-track">
             <div className="progress-bar-fill" style={{ width: `${transcribeProgress.percent}%` }} />

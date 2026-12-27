@@ -1,12 +1,16 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import zlib from 'node:zlib';
 import { BatchProjectFileData, ProjectFileData } from '../shared/types';
 
+const gzipAsync = promisify(zlib.gzip);
+const gunzipAsync = promisify(zlib.gunzip);
+
 export async function saveProjectFile(filePath: string, data: ProjectFileData): Promise<void> {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  await fs.promises.mkdir(path.dirname(filePath), { recursive: true });
   const json = JSON.stringify(data);
-  const gzipped = zlib.gzipSync(Buffer.from(json, 'utf8'), { level: 6 });
+  const gzipped = await gzipAsync(Buffer.from(json, 'utf8'), { level: 6 });
   await fs.promises.writeFile(filePath, gzipped);
 }
 
@@ -14,7 +18,7 @@ export async function loadProjectFile(filePath: string): Promise<ProjectFileData
   const buf = await fs.promises.readFile(filePath);
   let text: string;
   if (buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b) {
-    text = zlib.gunzipSync(buf).toString('utf8');
+    text = (await gunzipAsync(buf)).toString('utf8');
   } else {
     text = buf.toString('utf8');
   }
@@ -31,7 +35,7 @@ export async function saveBatchProjectFile(
 ): Promise<void> {
   await fs.promises.mkdir(path.dirname(filePath), { recursive: true });
   const json = JSON.stringify(data);
-  const gzipped = zlib.gzipSync(Buffer.from(json, 'utf8'), { level: 6 });
+  const gzipped = await gzipAsync(Buffer.from(json, 'utf8'), { level: 6 });
   const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
   await fs.promises.writeFile(tmpPath, gzipped);
   try {
@@ -46,7 +50,7 @@ export async function loadBatchProjectFile(filePath: string): Promise<BatchProje
   const buf = await fs.promises.readFile(filePath);
   let text: string;
   if (buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b) {
-    text = zlib.gunzipSync(buf).toString('utf8');
+    text = (await gunzipAsync(buf)).toString('utf8');
   } else {
     text = buf.toString('utf8');
   }

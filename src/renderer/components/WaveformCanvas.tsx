@@ -142,8 +142,8 @@ export const WaveformCanvas = forwardRef<WaveformCanvasHandle, WaveformCanvasPro
     onRangeSelectionChange(null);
   }, [waveform, onRangeSelectionChange]);
 
-  const applyZoomFactor = useCallback(
-    (factor: number) => {
+  const setZoomAnchored = useCallback(
+    (targetZoom: number) => {
       if (duration <= 0) return;
       const playheadInView =
         currentTime >= clampedViewStart && currentTime <= clampedViewStart + visibleDuration;
@@ -152,7 +152,7 @@ export const WaveformCanvas = forwardRef<WaveformCanvasHandle, WaveformCanvasPro
         : clampedViewStart + visibleDuration / 2;
       const anchorFrac = (anchorTime - clampedViewStart) / Math.max(0.001, visibleDuration);
 
-      const nextZoom = Math.max(1, Math.min(80, zoom * factor));
+      const nextZoom = Math.max(1, Math.min(80, targetZoom));
       const nextVis = Math.max(0.5, duration / nextZoom);
       const nextStart = Math.max(
         0,
@@ -161,7 +161,14 @@ export const WaveformCanvas = forwardRef<WaveformCanvasHandle, WaveformCanvasPro
       setZoom(nextZoom);
       setViewStart(nextStart);
     },
-    [duration, currentTime, clampedViewStart, visibleDuration, zoom]
+    [duration, currentTime, clampedViewStart, visibleDuration]
+  );
+
+  const applyZoomFactor = useCallback(
+    (factor: number) => {
+      setZoomAnchored(zoom * factor);
+    },
+    [setZoomAnchored, zoom]
   );
 
   useImperativeHandle(
@@ -867,10 +874,10 @@ export const WaveformCanvas = forwardRef<WaveformCanvasHandle, WaveformCanvasPro
               type="range"
               style={{ width: 68 }}
               min={1}
-              max={40}
+              max={80}
               step={0.5}
-              value={Math.min(40, zoom)}
-              onChange={(e) => setZoom(Number(e.target.value))}
+              value={Math.min(80, zoom)}
+              onChange={(e) => setZoomAnchored(Number(e.target.value))}
               title="Waveform zoom (+ / - / 0 to reset)"
             />
             <button

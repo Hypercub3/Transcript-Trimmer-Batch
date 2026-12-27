@@ -15,11 +15,13 @@ import {
   FolderOpen,
   FolderPlus,
   History,
+  Keyboard,
   Layers,
   Moon,
   Pause,
   Pencil,
   Play,
+  RefreshCw,
   RotateCcw,
   Save,
   Settings,
@@ -49,10 +51,12 @@ import {
   OpenRouterSttModel,
   PreviousBatchSessionSummary,
   SingleExportPreferences,
+  SUPPORTED_STT_LANGUAGES,
+  VAD_SLIDER_SPECS,
   VadConfig,
   VadPreset,
 } from '@shared/types';
-import { formatClockTime, formatDurationHuman } from '@shared/timelineEngine';
+import { formatClockTime, formatDurationHuman, vadConfigsEqual } from '@shared/timelineEngine';
 import {
   clampColumnWidth,
   DEFAULT_QUEUE_COLUMN_WIDTHS,
@@ -71,6 +75,8 @@ import {
 import { MiniTimelineCanvas } from './components/MiniTimelineCanvas';
 import { SettingsModal } from './components/SettingsModal';
 import { CliModal } from './components/CliModal';
+import { ShortcutsModal } from './components/ShortcutsModal';
+import { ConfirmDialogState, ConfirmModal } from './components/ConfirmModal';
 import { FileEditorView } from './components/FileEditorView';
 
 type QueueFilter = 'all' | 'active' | 'done' | 'issues';
@@ -134,12 +140,15 @@ export default function App() {
   const [dismissedRestore, setDismissedRestore] = useState(false);
   const [restoringSession, setRestoringSession] = useState(false);
   const [batchProjectPath, setBatchProjectPath] = useState<string | null>(null);
+  const [projectDirty, setProjectDirty] = useState(false);
   const latestConfigRef = useRef<BatchJobConfig | null>(null);
   const latestBatchProjectPathRef = useRef<string | null>(null);
   const hasItemsRef = useRef(false);
   const sessionDirtyVersionRef = useRef(0);
   const sessionSavedVersionRef = useRef(0);
   const skipNextAutosaveRef = useRef(false);
+  const skipNextDirtyMarkRef = useRef(false);
+  const recomputeTimerRef = useRef<number | null>(null);
 
   const [config, setConfig] = useState<BatchJobConfig>({
     ...DEFAULT_BATCH_CONFIG,
@@ -180,9 +189,16 @@ export default function App() {
   const [showVadTune, setShowVadTune] = useState(false);
   const [savingPresetName, setSavingPresetName] = useState('');
   const [showSavePreset, setShowSavePreset] = useState(false);
+  const [editingProjectFillers, setEditingProjectFillers] = useState(false);
+  const [projectFillerInput, setProjectFillerInput] = useState('');
+  const [customLangMode, setCustomLangMode] = useState(false);
+  const [inspectorCollapsed, setInspectorCollapsed] = useState(false);
 
   const [showSettingsModal, setShowSettingsModal] = useState(false);
   const [showCliModal, setShowCliModal] = useState(false);
+  const [showShortcutsModal, setShowShortcutsModal] = useState(false);
+  const [shortcutsQuery, setShortcutsQuery] = useState('');
+  const [confirmDialog, setConfirmDialog] = useState<ConfirmDialogState | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [scanning, setScanning] = useState(false);
   const [activeEditorSession, setActiveEditorSession] = useState<EditorSessionPayload | null>(null);
@@ -234,6 +250,9 @@ export default function App() {
   useEffect(() => {
     return () => {
       resizeCleanupRef.current?.();
+      if (recomputeTimerRef.current) {
+        window.clearTimeout(recomputeTimerRef.current);
+      }
     };
   }, []);
 
@@ -419,6 +438,7 @@ export default function App() {
         return;
       }
       skipNextAutosaveRef.current = true;
+      skipNextDirtyMarkRef.current = true;
       setSnapshot(restored.snapshot);
       setConfig((prev) => ({
         ...prev,
@@ -435,6 +455,7 @@ export default function App() {
       }
       setDismissedRestore(true);
       setBatchProjectPath(restored.projectPath ?? null);
+      setProjectDirty(false);
       const count = restored.snapshot.items.length;
       showToast(
         restored.missingCount > 0
@@ -460,16 +481,41 @@ export default function App() {
       showToast('Pause or cancel the active batch before creating a new project.', true);
       return;
     }
-    setActiveEditorSession(null);
-    const nextSnap = await window.batchApi.clearAll();
-    setSnapshot(nextSnap);
-    setSelectedItemId(null);
-    setBatchProjectPath(null);
-    setDismissedRestore(true);
-    setFilter('all');
-    setSearchQuery('');
-    showToast('Started a new empty batch project.');
-  }, [showToast, snapshot.running]);
+
+    const doClear = async () => {
+      setActiveEditorSession(null);
+      const nextSnap = await window.batchApi.clearAll();
+      setSnapshot(nextSnap);
+      setSelectedItemId(null);
+      setBatchProjectPath(null);
+      setProjectDirty(false);
+      setDismissedRestore(true);
+      setFilter('all');
+      setSearchQuery('');
+      showToast('Started a new empty batch project.');
+    };
+
+    if (snapshot.items.length > 0) {
+      const editedCount = snapshot.items.filter(
+        (i) => i.edited || i.hasCustomVad || i.hasTranscript || i.manualOverrideCount > 0
+      ).length;
+      setConfirmDialog({
+        title: 'Start New Batch Project?',
+        message:
+          `This will clear ${snapshot.items.length} file${snapshot.items.length === 1 ? '' : 's'} from the queue` +
+          (editedCount > 0
+            ? ` (including ${editedCount} with cached transcripts, custom VAD, or manual edits)`
+            : '') +
+          (batchProjectPath && projectDirty ? ' and discard unsaved changes to the current .tbatch project.' : '.'),
+        confirmLabel: 'Clear Queue',
+        danger: true,
+        onConfirm: doClear,
+      });
+      return;
+    }
+
+    await doClear();
+  }, [batchProjectPath, projectDirty, showToast, snapshot.items, snapshot.running]);
 
   // Save / Export & Open / Re-import Batch Project (.tbatch)
   const handleSaveBatchProject = useCallback(
@@ -491,11 +537,10 @@ export default function App() {
       }
 
       try {
-        const res = await window.batchApi.saveBatchProject(targetPath, {
-          ...config,
-          fillerWords: settings.defaultFillerWords,
-        });
+        const res = await window.batchApi.saveBatchProject(targetPath, config);
+        skipNextDirtyMarkRef.current = true;
         setBatchProjectPath(res.filePath);
+        setProjectDirty(false);
         showToast(
           `Saved batch project "${res.projectName}.tbatch" (${res.fileCount} file${res.fileCount === 1 ? '' : 's'}, settings & edits).`
         );
@@ -503,18 +548,15 @@ export default function App() {
         showToast(err instanceof Error ? err.message : String(err), true);
       }
     },
-    [batchProjectPath, config, settings.defaultFillerWords, showToast, snapshot.items.length]
+    [batchProjectPath, config, showToast, snapshot.items.length]
   );
 
-  const handleOpenBatchProjectFromPath = useCallback(
+  const loadBatchProjectNow = useCallback(
     async (filePath: string) => {
-      if (snapshot.running) {
-        showToast('Pause or finish the active batch before opening a project.', true);
-        return;
-      }
       try {
         const loaded = await window.batchApi.loadBatchProject(filePath);
         skipNextAutosaveRef.current = true;
+        skipNextDirtyMarkRef.current = true;
         setActiveEditorSession(null);
         setSnapshot(loaded.snapshot);
         setConfig((prev) => ({
@@ -528,6 +570,7 @@ export default function App() {
             : prev.fillerWords,
         }));
         setBatchProjectPath(loaded.filePath);
+        setProjectDirty(false);
         setDismissedRestore(true);
         if (loaded.snapshot.items.length > 0) {
           setSelectedItemId(loaded.snapshot.items[0].id);
@@ -540,10 +583,37 @@ export default function App() {
         );
       } catch (err) {
         skipNextAutosaveRef.current = false;
+        skipNextDirtyMarkRef.current = false;
         showToast(err instanceof Error ? err.message : String(err), true);
       }
     },
-    [showToast, snapshot.running]
+    [showToast]
+  );
+
+  const handleOpenBatchProjectFromPath = useCallback(
+    async (filePath: string, skipConfirm = false) => {
+      if (snapshot.running) {
+        showToast('Pause or finish the active batch before opening a project.', true);
+        return;
+      }
+      const hasWorkToReplace =
+        !skipConfirm &&
+        snapshot.items.length > 0 &&
+        (projectDirty ||
+          snapshot.items.some((i) => i.edited || i.hasCustomVad || i.hasTranscript));
+      if (hasWorkToReplace) {
+        const projName = filePath.split(/[\\/]/).pop() || filePath;
+        setConfirmDialog({
+          title: 'Replace Current Queue?',
+          message: `Opening "${projName}" will replace your current queue of ${snapshot.items.length} file${snapshot.items.length === 1 ? '' : 's'}. Save your current project first if you want to keep it.`,
+          confirmLabel: 'Open Project',
+          onConfirm: () => loadBatchProjectNow(filePath),
+        });
+        return;
+      }
+      await loadBatchProjectNow(filePath);
+    },
+    [loadBatchProjectNow, projectDirty, showToast, snapshot.items, snapshot.running]
   );
 
   const handleOpenBatchProjectDialog = useCallback(async () => {
@@ -556,9 +626,19 @@ export default function App() {
   // Open a .tbatch file passed on startup (e.g. dragged onto Transcript Trimmer Batch.exe)
   useEffect(() => {
     return window.batchApi.onStartupOpenBatchProject((filePath) => {
-      handleOpenBatchProjectFromPath(filePath);
+      handleOpenBatchProjectFromPath(filePath, true);
     });
   }, [handleOpenBatchProjectFromPath]);
+
+  // Track unsaved edits when a .tbatch project is open
+  useEffect(() => {
+    if (!batchProjectPath || snapshot.running) return;
+    if (skipNextDirtyMarkRef.current) {
+      skipNextDirtyMarkRef.current = false;
+      return;
+    }
+    setProjectDirty(true);
+  }, [batchProjectPath, config, snapshot.items, snapshot.running]);
 
   // Automatically persist the active batch queue + per-file editor state so it can be restored on next launch
   useEffect(() => {
@@ -649,27 +729,18 @@ export default function App() {
     setSnapshot(nextSnap);
   }, []);
 
-  const handleApplyVadFromEditor = useCallback(async (nextVad: VadConfig) => {
-    setConfig((prev) => ({
-      ...prev,
-      vadPresetId: 'custom',
-      vadConfig: { ...nextVad },
-    }));
-    const nextSnap = await window.batchApi.recomputeInherited(nextVad);
-    setSnapshot(nextSnap);
-  }, []);
-
-  const handleNavigateQueueInEditor = useCallback(
-    (direction: -1 | 1) => {
-      if (!activeEditorSession) return;
-      const idx = sortedItems.findIndex((i) => i.id === activeEditorSession.itemId);
-      if (idx === -1) return;
-      const next = sortedItems[idx + direction];
-      if (next) {
-        handleOpenInEditor(next.id);
-      }
+  const handleApplyVadFromEditor = useCallback(
+    async (nextVad: VadConfig) => {
+      const matched = allPresets.find((p) => vadConfigsEqual(p.config, nextVad));
+      setConfig((prev) => ({
+        ...prev,
+        vadPresetId: matched?.id ?? 'custom',
+        vadConfig: { ...nextVad },
+      }));
+      const nextSnap = await window.batchApi.recomputeInherited(nextVad);
+      setSnapshot(nextSnap);
     },
-    [activeEditorSession, sortedItems, handleOpenInEditor]
+    [allPresets]
   );
 
   // Add paths helper
@@ -730,25 +801,34 @@ export default function App() {
       return;
     }
 
+    const pendingSelected = selectedItems.filter(
+      (i) => i.status === 'queued' || i.status === 'failed' || i.status === 'cancelled'
+    );
+    const shouldRerunCompleted = pendingSelected.length === 0;
+
     if (
       config.transcribeEnabled &&
       config.workflowMode !== 'export-ttrim' &&
-      !settings.hasApiKey
+      !settings.hasApiKey &&
+      selectedItems.some((i) => !i.isProject && !i.hasTranscript)
     ) {
       showToast('OpenRouter API key required when transcription is enabled. Opening Settings...', true);
       setShowSettingsModal(true);
       return;
     }
 
+    if (shouldRerunCompleted) {
+      showToast(
+        `Re-running ${selectedItems.length} selected file${selectedItems.length === 1 ? '' : 's'} with current settings...`
+      );
+    }
+
     try {
-      await window.batchApi.startBatch({
-        ...config,
-        fillerWords: settings.defaultFillerWords,
-      });
+      await window.batchApi.startBatch(config, { rerunCompleted: shouldRerunCompleted });
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), true);
     }
-  }, [config, settings.defaultFillerWords, settings.hasApiKey, showToast, snapshot.items, snapshot.paused, snapshot.running]);
+  }, [config, settings.hasApiKey, showToast, snapshot.items, snapshot.paused, snapshot.running]);
 
   const handleTranscribeAll = useCallback(async () => {
     if (snapshot.running) return;
@@ -766,26 +846,22 @@ export default function App() {
       await window.batchApi.transcribeAll({
         ...config,
         transcribeEnabled: true,
-        fillerWords: settings.defaultFillerWords,
       });
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), true);
     }
-  }, [config, settings.defaultFillerWords, settings.hasApiKey, showToast, snapshot.items, snapshot.running]);
+  }, [config, settings.hasApiKey, showToast, snapshot.items, snapshot.running]);
 
   const handleRetryFailed = useCallback(async () => {
     const res = await window.batchApi.resetFailed();
     if (res.count === 0) return;
     showToast(`Re-queued ${res.count} failed item${res.count === 1 ? '' : 's'} (VAD cache preserved).`);
     try {
-      await window.batchApi.startBatch({
-        ...config,
-        fillerWords: settings.defaultFillerWords,
-      });
+      await window.batchApi.startBatch(config);
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), true);
     }
-  }, [config, settings.defaultFillerWords, showToast]);
+  }, [config, showToast]);
 
   // Menu shortcuts from Electron main process
   useEffect(() => {
@@ -827,6 +903,9 @@ export default function App() {
         case 'transcribe-all':
           if (!activeEditorSession) handleTranscribeAll();
           break;
+        case 'shortcuts':
+          setShowShortcutsModal((v) => !v);
+          break;
         case 'toggle-theme':
           window.batchApi
             .saveSettings({ theme: settings.theme === 'dark' ? 'light' : 'dark' })
@@ -867,12 +946,17 @@ export default function App() {
         return lower.endsWith('.tbatch') || lower.endsWith('.ttrim-batch');
       });
       if (batchProj) {
+        if (paths.length > 1) {
+          showToast(
+            'Opening dropped .tbatch project — drop extra media files afterward to add them to this project.'
+          );
+        }
         await handleOpenBatchProjectFromPath(batchProj);
         return;
       }
       await handleAddPaths(paths);
     },
-    [handleAddPaths, handleOpenBatchProjectFromPath]
+    [handleAddPaths, handleOpenBatchProjectFromPath, showToast]
   );
 
   // Derived metrics & preflight estimates
@@ -897,19 +981,27 @@ export default function App() {
 
     const selectedModel = models.find((m) => m.id === config.transcribeOptions.model);
     const ratePerMin = selectedModel?.pricingPerMinuteUsd ?? null;
-    const billableSec = selected
-      .filter((i) => !i.isProject)
-      .reduce((acc, i) => acc + i.durationSec, 0);
+    const untranscribedSelected = selected.filter((i) => !i.isProject && !i.hasTranscript);
+    const billableSec = untranscribedSelected.reduce((acc, i) => acc + i.durationSec, 0);
+    const transcribeAllEstCost =
+      ratePerMin !== null && billableSec > 0 ? (billableSec / 60) * ratePerMin : null;
     const estCost =
       config.transcribeEnabled && config.workflowMode !== 'export-ttrim' && ratePerMin !== null
         ? (billableSec / 60) * ratePerMin
         : null;
 
     const untranscribedSelectedCount = selected.filter((i) => !i.hasTranscript).length;
+    const pendingSelectedCount = selected.filter(
+      (i) => i.status === 'queued' || i.status === 'failed' || i.status === 'cancelled'
+    ).length;
+    const completedSelectedCount = selected.length - pendingSelectedCount;
 
     return {
       selectedCount: selected.length,
+      pendingSelectedCount,
+      completedSelectedCount,
       untranscribedSelectedCount,
+      transcribeAllEstCost,
       totalDur,
       doneCount: done.length,
       skippedCount: skipped.length,
@@ -995,6 +1087,86 @@ export default function App() {
     return snapshot.items.find((i) => i.id === selectedItemId) ?? snapshot.items[0];
   }, [snapshot.items, selectedItemId]);
 
+  // Queue-view keyboard navigation (Arrows, Enter, Space, and '?' shortcuts modal)
+  useEffect(() => {
+    if (activeEditorSession) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (showSettingsModal || showCliModal || showShortcutsModal || confirmDialog) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+
+      if (e.key === '?') {
+        e.preventDefault();
+        setShowShortcutsModal(true);
+        return;
+      }
+
+      if (filteredItems.length === 0) return;
+
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        const curIdx = inspectedItem
+          ? filteredItems.findIndex((i) => i.id === inspectedItem.id)
+          : -1;
+        const nextIdx =
+          e.key === 'ArrowDown'
+            ? Math.min(filteredItems.length - 1, curIdx + 1)
+            : Math.max(0, curIdx <= 0 ? 0 : curIdx - 1);
+        const nextItem = filteredItems[nextIdx];
+        if (nextItem) {
+          setSelectedItemId(nextItem.id);
+          const rowEl = tableWrapRef.current?.querySelector(
+            `tr[data-item-id="${CSS.escape(nextItem.id)}"]`
+          );
+          rowEl?.scrollIntoView({ block: 'nearest' });
+        }
+        return;
+      }
+
+      const isInteractiveTarget = Boolean(
+        target && (target.tagName === 'BUTTON' || target.tagName === 'A')
+      );
+
+      if (e.key === 'Enter' && !isInteractiveTarget && inspectedItem && !snapshot.running) {
+        e.preventDefault();
+        void handleOpenInEditor(inspectedItem.id);
+        return;
+      }
+
+      if (
+        e.code === 'Space' &&
+        !isInteractiveTarget &&
+        inspectedItem &&
+        inspectedItem.status !== 'running'
+      ) {
+        e.preventDefault();
+        void window.batchApi.setItemSelected(inspectedItem.id, !inspectedItem.selected);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    activeEditorSession,
+    confirmDialog,
+    filteredItems,
+    handleOpenInEditor,
+    inspectedItem,
+    showCliModal,
+    showSettingsModal,
+    showShortcutsModal,
+    snapshot.running,
+  ]);
+
   const allSelected = snapshot.items.length > 0 && snapshot.items.every((i) => i.selected);
   const isLossy =
     config.audioFormat === 'mp3' || config.audioFormat === 'm4a' || config.audioFormat === 'ogg';
@@ -1020,8 +1192,15 @@ export default function App() {
       if (key === 'endThreshold' && (value as number) > nextVad.startThreshold) {
         nextVad.startThreshold = value as number;
       }
-      window.batchApi.recomputeInherited(nextVad).then(setSnapshot).catch(() => {});
-      return { ...prev, vadPresetId: 'custom', vadConfig: nextVad };
+      if (recomputeTimerRef.current) {
+        window.clearTimeout(recomputeTimerRef.current);
+      }
+      recomputeTimerRef.current = window.setTimeout(() => {
+        recomputeTimerRef.current = null;
+        window.batchApi.recomputeInherited(nextVad).then(setSnapshot).catch(() => {});
+      }, 150);
+      const matched = allPresets.find((p) => vadConfigsEqual(p.config, nextVad));
+      return { ...prev, vadPresetId: matched?.id ?? 'custom', vadConfig: nextVad };
     });
   };
 
@@ -1096,17 +1275,65 @@ export default function App() {
     config.exportTranscripts,
   ]);
 
+  const handleOpenPathWithFeedback = useCallback(
+    (targetPath: string) => {
+      window.batchApi.openPath(targetPath).then((res) => {
+        if (!res.opened && res.error) {
+          showToast(res.error, true);
+        }
+      });
+    },
+    [showToast]
+  );
+
+  const handleShowInFolderWithFeedback = useCallback(
+    (filePath: string) => {
+      window.batchApi.showInFolder(filePath).then((res) => {
+        if (!res.opened && res.error) {
+          showToast(res.error, true);
+        }
+      });
+    },
+    [showToast]
+  );
+
+  const isQueueFiltered = filter !== 'all' || searchQuery.trim().length > 0;
+  const editorNavItems = useMemo(() => {
+    if (
+      activeEditorSession &&
+      isQueueFiltered &&
+      filteredItems.some((i) => i.id === activeEditorSession.itemId)
+    ) {
+      return filteredItems;
+    }
+    return sortedItems;
+  }, [activeEditorSession, filteredItems, isQueueFiltered, sortedItems]);
+
   const activeEditorQueueIdx = activeEditorSession
-    ? sortedItems.findIndex((i) => i.id === activeEditorSession.itemId)
+    ? editorNavItems.findIndex((i) => i.id === activeEditorSession.itemId)
     : -1;
 
-  if (activeEditorSession) {
-    return (
-      <>
+  const handleNavigateQueueInEditorFiltered = useCallback(
+    (direction: -1 | 1) => {
+      if (!activeEditorSession) return;
+      const idx = editorNavItems.findIndex((i) => i.id === activeEditorSession.itemId);
+      if (idx === -1) return;
+      const next = editorNavItems[idx + direction];
+      if (next) {
+        handleOpenInEditor(next.id);
+      }
+    },
+    [activeEditorSession, editorNavItems, handleOpenInEditor]
+  );
+
+  return (
+    <>
+      {activeEditorSession ? (
         <FileEditorView
           session={activeEditorSession}
           queueIndex={Math.max(0, activeEditorQueueIdx)}
-          queueTotal={sortedItems.length}
+          queueTotal={editorNavItems.length}
+          isQueueFiltered={isQueueFiltered && editorNavItems === filteredItems}
           batchVadConfig={config.vadConfig}
           batchTranscribeOptions={config.transcribeOptions}
           singleExportPrefs={resolvedSingleExportPrefs}
@@ -1117,6 +1344,9 @@ export default function App() {
           modelsWarning={modelsWarning}
           onRefreshModels={refreshModels}
           onOpenSettings={() => setShowSettingsModal(true)}
+          onOpenShortcuts={() => setShowShortcutsModal(true)}
+          isSettingsOpen={showSettingsModal}
+          isShortcutsOpen={showShortcutsModal}
           onToggleTheme={() =>
             window.batchApi
               .saveSettings({ theme: settings.theme === 'dark' ? 'light' : 'dark' })
@@ -1127,89 +1357,21 @@ export default function App() {
           onApplyVadToBatch={handleApplyVadFromEditor}
           onPersistState={handlePersistEditorState}
           onBackToQueue={() => setActiveEditorSession(null)}
-          onNavigateQueue={handleNavigateQueueInEditor}
+          onNavigateQueue={handleNavigateQueueInEditorFiltered}
           showToast={showToast}
         />
-
-        {openingEditor && (
-          <div className="modal-backdrop">
-            <div className="modal-card" style={{ maxWidth: 440 }}>
-              <div className="modal-body" style={{ padding: 22 }}>
-                <div style={{ fontWeight: 700, fontSize: 14 }}>{openingEditor.fileName}</div>
-                <div style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
-                  {openingEditor.message}
-                </div>
-                <div className="progress-bar-track">
-                  <div
-                    className="progress-bar-fill"
-                    style={{ width: `${openingEditor.percent}%` }}
-                  />
-                </div>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {showSettingsModal && (
-          <SettingsModal
-            settings={settings}
-            onClose={() => setShowSettingsModal(false)}
-            onSaveApiKey={async (key) => {
-              const updated = await window.batchApi.setApiKey(key);
-              setSettings(updated);
-              refreshModels();
-            }}
-            onSaveSettings={async (patch) => {
-              const updated = await window.batchApi.saveSettings(patch);
-              setSettings(updated);
-              if (patch.defaultFillerWords) {
-                setConfig((prev) => ({ ...prev, fillerWords: patch.defaultFillerWords! }));
-              }
-              if (patch.startupBehavior === 'restore-prompt') {
-                setDismissedRestore(false);
-                window.batchApi
-                  .getPreviousSessionSummary()
-                  .then((summary) => setPreviousSession(summary))
-                  .catch(() => {});
-              }
-              showToast('Settings saved.');
-            }}
-            onTestOpenRouter={async () => {
-              const res = await window.batchApi.listSttModels();
-              setModels(res.models);
-              setModelsWarning(res.warning ?? null);
-              return {
-                ok: res.fromLiveCatalog,
-                message: res.fromLiveCatalog
-                  ? `Connected! Loaded ${res.models.length} OpenRouter STT models.`
-                  : res.warning || 'Could not reach OpenRouter.',
-              };
-            }}
-          />
-        )}
-
-        {toast && (
-          <div className={`toast ${toast.isError ? 'toast-err' : ''}`}>
-            {toast.isError && <AlertTriangle size={14} />}
-            <span>{toast.message}</span>
-          </div>
-        )}
-      </>
-    );
-  }
-
-  return (
-    <div
-      className="app-shell"
-      onDragOver={(e) => {
-        e.preventDefault();
-        if (!isDragging) setIsDragging(true);
-      }}
-      onDragLeave={(e) => {
-        if (e.currentTarget === e.target) setIsDragging(false);
-      }}
-      onDrop={handleDrop}
-    >
+      ) : (
+        <div
+          className="app-shell"
+          onDragOver={(e) => {
+            e.preventDefault();
+            if (!isDragging) setIsDragging(true);
+          }}
+          onDragLeave={(e) => {
+            if (e.currentTarget === e.target) setIsDragging(false);
+          }}
+          onDrop={handleDrop}
+        >
       {/* Top Bar */}
       <header className="topbar">
         <div className="topbar-left">
@@ -1271,10 +1433,15 @@ export default function App() {
               type="button"
               className="badge badge-accent"
               style={{ cursor: 'pointer' }}
-              title={`${batchProjectPath} (click to show in Explorer)`}
-              onClick={() => window.batchApi.showInFolder(batchProjectPath)}
+              title={
+                projectDirty
+                  ? `${batchProjectPath} (unsaved changes — Ctrl+S to save, click to show in Explorer)`
+                  : `${batchProjectPath} (click to show in Explorer)`
+              }
+              onClick={() => handleShowInFolderWithFeedback(batchProjectPath)}
             >
               {batchProjectPath.split(/[\\/]/).pop()}
+              {projectDirty ? ' •' : ''}
             </button>
           )}
         </div>
@@ -1306,13 +1473,20 @@ export default function App() {
         </div>
 
         <div className="topbar-right">
-          <button className="btn" onClick={() => setShowCliModal(true)} title="Show headless CLI command">
+          <button className="btn" onClick={() => setShowCliModal(true)} title="Show headless CLI command (Ctrl+Shift+C)">
             <Terminal size={14} />
             <span>CLI Command</span>
           </button>
           <button
             className="btn btn-icon"
-            title="Toggle Light / Dark Theme"
+            title="Keyboard Shortcuts (? or Ctrl+/)"
+            onClick={() => setShowShortcutsModal(true)}
+          >
+            <Keyboard size={14} />
+          </button>
+          <button
+            className="btn btn-icon"
+            title="Toggle Light / Dark Theme (Ctrl+Shift+L)"
             onClick={() =>
               window.batchApi
                 .saveSettings({ theme: settings.theme === 'dark' ? 'light' : 'dark' })
@@ -1365,7 +1539,15 @@ export default function App() {
                     type="button"
                     disabled={snapshot.running}
                     className={`workflow-btn ${active ? 'active' : ''}`}
-                    onClick={() => setConfig((prev) => ({ ...prev, workflowMode: wf.id }))}
+                    onClick={() => {
+                      if (config.workflowMode === wf.id) return;
+                      setConfig((prev) => ({ ...prev, workflowMode: wf.id }));
+                      if (stats.doneCount + stats.skippedCount + stats.warnCount > 0) {
+                        showToast(
+                          `Switched to ${wf.title.replace(/^\d+\.\s*/, '')} — click Re-run Batch or Reset Queue to process completed files.`
+                        );
+                      }
+                    }}
                   >
                     <div className="wf-title">
                       <span>{wf.title}</span>
@@ -1446,8 +1628,8 @@ export default function App() {
               <div>
                 <span>Start / End:</span>{' '}
                 <code>
-                  {config.vadConfig.startThreshold.toFixed(2)} /{' '}
-                  {config.vadConfig.endThreshold.toFixed(2)}
+                  {Math.round(config.vadConfig.startThreshold * 100)}% /{' '}
+                  {Math.round(config.vadConfig.endThreshold * 100)}%
                 </code>
               </div>
               <div>
@@ -1479,122 +1661,27 @@ export default function App() {
 
             {showVadTune && (
               <div className="vad-sliders-box">
-                <div className="slider-row">
-                  <div className="slider-head">
-                    <span>Speech Start Threshold</span>
-                    <code>{config.vadConfig.startThreshold.toFixed(2)}</code>
-                  </div>
-                  <input
-                    type="range"
-                    min={0.1}
-                    max={0.95}
-                    step={0.01}
-                    disabled={snapshot.running}
-                    value={config.vadConfig.startThreshold}
-                    onChange={(e) => updateVadField('startThreshold', Number(e.target.value))}
-                  />
-                </div>
-                <div className="slider-row">
-                  <div className="slider-head">
-                    <span>Speech End (Hysteresis)</span>
-                    <code>{config.vadConfig.endThreshold.toFixed(2)}</code>
-                  </div>
-                  <input
-                    type="range"
-                    min={0.05}
-                    max={0.9}
-                    step={0.01}
-                    disabled={snapshot.running}
-                    value={config.vadConfig.endThreshold}
-                    onChange={(e) => updateVadField('endThreshold', Number(e.target.value))}
-                  />
-                </div>
-                <div className="slider-row">
-                  <div className="slider-head">
-                    <span>Min Silence Duration</span>
-                    <code>{config.vadConfig.minSilenceMs} ms</code>
-                  </div>
-                  <input
-                    type="range"
-                    min={100}
-                    max={2500}
-                    step={25}
-                    disabled={snapshot.running}
-                    value={config.vadConfig.minSilenceMs}
-                    onChange={(e) => updateVadField('minSilenceMs', Number(e.target.value))}
-                  />
-                </div>
-                <div className="slider-row">
-                  <div className="slider-head">
-                    <span>Min Speech Burst</span>
-                    <code>{config.vadConfig.minSpeechMs} ms</code>
-                  </div>
-                  <input
-                    type="range"
-                    min={50}
-                    max={1000}
-                    step={10}
-                    disabled={snapshot.running}
-                    value={config.vadConfig.minSpeechMs}
-                    onChange={(e) => updateVadField('minSpeechMs', Number(e.target.value))}
-                  />
-                </div>
-                <div className="slider-row">
-                  <div className="slider-head">
-                    <span>Pre / Post Padding</span>
-                    <code>
-                      {config.vadConfig.prePadMs} / {config.vadConfig.postPadMs} ms
-                    </code>
-                  </div>
-                  <div className="two-col">
-                    <input
-                      type="range"
-                      min={0}
-                      max={500}
-                      step={10}
-                      disabled={snapshot.running}
-                      value={config.vadConfig.prePadMs}
-                      onChange={(e) => updateVadField('prePadMs', Number(e.target.value))}
-                    />
-                    <input
-                      type="range"
-                      min={0}
-                      max={500}
-                      step={10}
-                      disabled={snapshot.running}
-                      value={config.vadConfig.postPadMs}
-                      onChange={(e) => updateVadField('postPadMs', Number(e.target.value))}
-                    />
-                  </div>
-                </div>
-                <div className="slider-row">
-                  <div className="slider-head">
-                    <span>Merge Gap / Crossfade</span>
-                    <code>
-                      {config.vadConfig.mergeGapMs} / {config.vadConfig.crossfadeMs} ms
-                    </code>
-                  </div>
-                  <div className="two-col">
-                    <input
-                      type="range"
-                      min={0}
-                      max={600}
-                      step={10}
-                      disabled={snapshot.running}
-                      value={config.vadConfig.mergeGapMs}
-                      onChange={(e) => updateVadField('mergeGapMs', Number(e.target.value))}
-                    />
-                    <input
-                      type="range"
-                      min={0}
-                      max={80}
-                      step={1}
-                      disabled={snapshot.running}
-                      value={config.vadConfig.crossfadeMs}
-                      onChange={(e) => updateVadField('crossfadeMs', Number(e.target.value))}
-                    />
-                  </div>
-                </div>
+                {VAD_SLIDER_SPECS.map((s) => {
+                  const val = config.vadConfig[s.key];
+                  return (
+                    <div key={s.key} className="slider-row" title={s.hint}>
+                      <div className="slider-head">
+                        <span>{s.label}</span>
+                        <code>{s.format(val)}</code>
+                      </div>
+                      <input
+                        type="range"
+                        aria-label={s.label}
+                        min={s.min}
+                        max={s.max}
+                        step={s.step}
+                        disabled={snapshot.running}
+                        value={val}
+                        onChange={(e) => updateVadField(s.key, Number(e.target.value))}
+                      />
+                    </div>
+                  );
+                })}
 
                 {!showSavePreset ? (
                   <button
@@ -1648,7 +1735,10 @@ export default function App() {
           >
             <div className="card-heading">
               <span>OpenRouter STT</span>
-              <label className="inline-toggle">
+              <label
+                className="inline-toggle"
+                title="Automatically transcribe untranscribed files during Run Batch"
+              >
                 <input
                   type="checkbox"
                   disabled={snapshot.running || config.workflowMode === 'export-ttrim'}
@@ -1657,18 +1747,25 @@ export default function App() {
                     setConfig((prev) => ({ ...prev, transcribeEnabled: e.target.checked }))
                   }
                 />
-                <span>Enable</span>
+                <span>Auto in Batch</span>
               </label>
             </div>
 
-            <div className={!config.transcribeEnabled ? 'block-disabled' : ''}>
+            {!config.transcribeEnabled && config.workflowMode !== 'export-ttrim' && (
+              <div className="check-sub" style={{ marginTop: -4 }}>
+                Auto-transcribe is off for Run Batch; model &amp; filler options below still apply to{' '}
+                <strong>Transcribe All</strong>.
+              </div>
+            )}
+
+            <div className={config.workflowMode === 'export-ttrim' ? 'block-disabled' : ''}>
               <div className="form-field">
                 <label className="form-label">
                   STT Model {modelsLoading ? '(loading...)' : ''}
                 </label>
                 <select
                   className="select"
-                  disabled={snapshot.running || !config.transcribeEnabled}
+                  disabled={snapshot.running || config.workflowMode === 'export-ttrim'}
                   value={config.transcribeOptions.model}
                   onChange={(e) =>
                     setConfig((prev) => ({
@@ -1693,28 +1790,43 @@ export default function App() {
                   <label className="form-label">Language</label>
                   <select
                     className="select"
-                    disabled={snapshot.running || !config.transcribeEnabled}
-                    value={config.transcribeOptions.language || 'auto'}
-                    onChange={(e) =>
-                      setConfig((prev) => ({
-                        ...prev,
-                        transcribeOptions: { ...prev.transcribeOptions, language: e.target.value },
-                      }))
+                    disabled={snapshot.running || config.workflowMode === 'export-ttrim'}
+                    value={
+                      customLangMode ||
+                      (config.transcribeOptions.language &&
+                        !SUPPORTED_STT_LANGUAGES.some(
+                          (l) => l.code === config.transcribeOptions.language
+                        ))
+                        ? '__custom__'
+                        : config.transcribeOptions.language || 'auto'
                     }
+                    onChange={(e) => {
+                      if (e.target.value === '__custom__') {
+                        setCustomLangMode(true);
+                      } else {
+                        setCustomLangMode(false);
+                        setConfig((prev) => ({
+                          ...prev,
+                          transcribeOptions: {
+                            ...prev.transcribeOptions,
+                            language: e.target.value,
+                          },
+                        }));
+                      }
+                    }}
                   >
-                    <option value="auto">Auto-detect</option>
-                    <option value="en">English (en)</option>
-                    <option value="es">Spanish (es)</option>
-                    <option value="fr">French (fr)</option>
-                    <option value="de">German (de)</option>
-                    <option value="pt">Portuguese (pt)</option>
-                    <option value="ja">Japanese (ja)</option>
+                    {SUPPORTED_STT_LANGUAGES.map((l) => (
+                      <option key={l.code} value={l.code}>
+                        {l.label}
+                      </option>
+                    ))}
+                    <option value="__custom__">Custom code...</option>
                   </select>
                 </div>
                 <label className="check-row compact" style={{ alignSelf: 'end', height: 30 }}>
                   <input
                     type="checkbox"
-                    disabled={snapshot.running || !config.transcribeEnabled}
+                    disabled={snapshot.running || config.workflowMode === 'export-ttrim'}
                     checked={config.transcribeOptions.diarize}
                     onChange={(e) =>
                       setConfig((prev) => ({
@@ -1727,23 +1839,101 @@ export default function App() {
                 </label>
               </div>
 
-              <label className="check-row boxed" style={{ marginTop: 8 }}>
-                <input
-                  type="checkbox"
-                  disabled={snapshot.running || !config.transcribeEnabled}
-                  checked={config.autoCutFillers}
-                  onChange={(e) =>
-                    setConfig((prev) => ({ ...prev, autoCutFillers: e.target.checked }))
-                  }
-                />
-                <div>
-                  <div className="check-title">Auto-cut filler words</div>
-                  <div className="check-sub">
-                    {settings.defaultFillerWords.slice(0, 6).join(', ')}
-                    {settings.defaultFillerWords.length > 6 ? '...' : ''}
-                  </div>
+              {(customLangMode ||
+                (config.transcribeOptions.language &&
+                  !SUPPORTED_STT_LANGUAGES.some(
+                    (l) => l.code === config.transcribeOptions.language
+                  ))) && (
+                <div className="form-field" style={{ marginTop: 6 }}>
+                  <input
+                    className="input mono"
+                    placeholder="ISO-639-1 code (e.g. ru, uk, ar, pl)"
+                    disabled={snapshot.running || config.workflowMode === 'export-ttrim'}
+                    value={
+                      config.transcribeOptions.language === 'auto'
+                        ? ''
+                        : config.transcribeOptions.language || ''
+                    }
+                    onChange={(e) =>
+                      setConfig((prev) => ({
+                        ...prev,
+                        transcribeOptions: {
+                          ...prev.transcribeOptions,
+                          language: e.target.value.trim().toLowerCase() || 'auto',
+                        },
+                      }))
+                    }
+                  />
                 </div>
-              </label>
+              )}
+
+              <div className="check-row boxed" style={{ marginTop: 8, flexDirection: 'column', gap: 6 }}>
+                <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', width: '100%', gap: 8 }}>
+                  <label style={{ display: 'flex', alignItems: 'flex-start', gap: 8, cursor: 'pointer', flex: 1 }}>
+                    <input
+                      type="checkbox"
+                      disabled={snapshot.running || config.workflowMode === 'export-ttrim'}
+                      checked={config.autoCutFillers}
+                      onChange={(e) =>
+                        setConfig((prev) => ({ ...prev, autoCutFillers: e.target.checked }))
+                      }
+                    />
+                    <div>
+                      <div className="check-title">Auto-cut filler words</div>
+                      <div className="check-sub">
+                        {config.fillerWords.slice(0, 6).join(', ')}
+                        {config.fillerWords.length > 6 ? ` (+${config.fillerWords.length - 6})` : ''}
+                      </div>
+                    </div>
+                  </label>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-ghost"
+                    style={{ height: 22, padding: '0 6px', fontSize: 11 }}
+                    disabled={snapshot.running || config.workflowMode === 'export-ttrim'}
+                    onClick={() => {
+                      if (!editingProjectFillers) {
+                        setProjectFillerInput(config.fillerWords.join(', '));
+                      }
+                      setEditingProjectFillers((v) => !v);
+                    }}
+                  >
+                    {editingProjectFillers ? 'Done' : 'Edit'}
+                  </button>
+                </div>
+                {editingProjectFillers && (
+                  <div className="row-gap" style={{ width: '100%' }}>
+                    <input
+                      className="input"
+                      style={{ flex: 1, height: 26, fontSize: 11.5 }}
+                      placeholder="um, uh, er, you know..."
+                      value={projectFillerInput}
+                      onChange={(e) => setProjectFillerInput(e.target.value)}
+                      onBlur={() => {
+                        const next = projectFillerInput
+                          .split(',')
+                          .map((s) => s.trim().toLowerCase())
+                          .filter(Boolean);
+                        if (next.length > 0) {
+                          setConfig((prev) => ({ ...prev, fillerWords: next }));
+                        }
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          const next = projectFillerInput
+                            .split(',')
+                            .map((s) => s.trim().toLowerCase())
+                            .filter(Boolean);
+                          if (next.length > 0) {
+                            setConfig((prev) => ({ ...prev, fillerWords: next }));
+                          }
+                          setEditingProjectFillers(false);
+                        }
+                      }}
+                    />
+                  </div>
+                )}
+              </div>
             </div>
           </section>
 
@@ -1841,6 +2031,11 @@ export default function App() {
                       </label>
                     ))}
                   </div>
+                  {!config.transcribeEnabled && !snapshot.items.some((i) => i.hasTranscript) && (
+                    <div className="check-sub">
+                      Applies to transcribed files &amp; .ttrim projects with transcripts.
+                    </div>
+                  )}
                 </div>
 
                 <label className="check-row compact">
@@ -1938,8 +2133,25 @@ export default function App() {
                   setConfig((prev) => ({ ...prev, maxWorkers: Number(e.target.value) }))
                 }
               />
-              <div className="slider-foot">
-                <span>API retries: {config.maxRetries}× exp. backoff</span>
+              <div className="slider-foot" style={{ alignItems: 'center' }}>
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                  <span>API retries:</span>
+                  <select
+                    className="select"
+                    style={{ height: 22, width: 58, padding: '0 4px', fontSize: 11 }}
+                    disabled={snapshot.running}
+                    value={config.maxRetries}
+                    onChange={(e) =>
+                      setConfig((prev) => ({ ...prev, maxRetries: Number(e.target.value) }))
+                    }
+                  >
+                    {[0, 1, 2, 3, 4, 5, 6, 7, 8].map((n) => (
+                      <option key={n} value={n}>
+                        {n}×
+                      </option>
+                    ))}
+                  </select>
+                </label>
                 <span>~{(config.maxWorkers * 0.55).toFixed(1)} GB est. RAM/hr</span>
               </div>
             </div>
@@ -1954,16 +2166,27 @@ export default function App() {
               <div className="row-gap wrap">
                 <button
                   className="btn btn-primary"
-                  disabled={snapshot.items.length === 0 || (snapshot.running && !snapshot.paused)}
+                  disabled={snapshot.items.length === 0 || stats.selectedCount === 0 || snapshot.running}
                   onClick={handleRunBatch}
+                  title={
+                    !snapshot.running &&
+                    stats.pendingSelectedCount === 0 &&
+                    stats.completedSelectedCount > 0
+                      ? 'All checked files already completed — click to re-run them with current settings (Ctrl+Enter)'
+                      : 'Start processing checked queue items (Ctrl+Enter)'
+                  }
                 >
                   <Play size={14} />
                   <span>
                     {snapshot.running
                       ? snapshot.paused
-                        ? 'Resume Batch'
+                        ? 'Paused'
                         : 'Running...'
-                      : `Run Batch (${stats.selectedCount})`}
+                      : stats.pendingSelectedCount > 0
+                        ? `Run Batch (${stats.pendingSelectedCount})`
+                        : stats.completedSelectedCount > 0
+                          ? `Re-run Batch (${stats.completedSelectedCount})`
+                          : 'Run Batch (0)'}
                   </span>
                 </button>
 
@@ -1975,7 +2198,13 @@ export default function App() {
                     stats.untranscribedSelectedCount === 0
                   }
                   onClick={handleTranscribeAll}
-                  title="Transcribe all selected files via OpenRouter without exporting audio yet (skips files that already have transcripts)"
+                  title={
+                    `Transcribe ${stats.untranscribedSelectedCount} checked file(s) via ${stats.selectedModel?.name ?? config.transcribeOptions.model}` +
+                    (stats.transcribeAllEstCost !== null
+                      ? ` (~$${stats.transcribeAllEstCost.toFixed(2)} est.)`
+                      : '') +
+                    ' without exporting audio yet'
+                  }
                 >
                   <Sparkles size={14} />
                   <span>
@@ -1986,7 +2215,7 @@ export default function App() {
                 </button>
 
                 <button
-                  className="btn"
+                  className={`btn ${snapshot.running && snapshot.paused ? 'btn-primary' : ''}`}
                   disabled={!snapshot.running}
                   onClick={() =>
                     snapshot.paused
@@ -1994,7 +2223,7 @@ export default function App() {
                       : window.batchApi.pauseBatch()
                   }
                 >
-                  <Pause size={14} />
+                  {snapshot.paused ? <Play size={14} /> : <Pause size={14} />}
                   <span>{snapshot.paused ? 'Resume' : 'Pause'}</span>
                 </button>
 
@@ -2019,7 +2248,7 @@ export default function App() {
                 {config.outputDir && (
                   <button
                     className="btn btn-sm"
-                    onClick={() => window.batchApi.openPath(config.outputDir)}
+                    onClick={() => handleOpenPathWithFeedback(config.outputDir)}
                   >
                     <FolderOpen size={13} />
                     <span>Open Output</span>
@@ -2035,7 +2264,24 @@ export default function App() {
                 <button
                   className="btn btn-sm"
                   disabled={snapshot.running || snapshot.items.length === 0}
-                  onClick={() => window.batchApi.resetAll()}
+                  onClick={() => {
+                    const completedOrEdited = snapshot.items.filter(
+                      (i) => i.status !== 'queued' || i.outputs.length > 0
+                    ).length;
+                    if (completedOrEdited === 0) {
+                      window.batchApi.resetAll();
+                      return;
+                    }
+                    setConfirmDialog({
+                      title: 'Reset Queue Statuses?',
+                      message: `Reset all ${snapshot.items.length} queue item${snapshot.items.length === 1 ? '' : 's'} back to Queued? Cached VAD, transcripts, and editor edits are preserved, but output links will be cleared.`,
+                      confirmLabel: 'Reset Queue',
+                      onConfirm: async () => {
+                        await window.batchApi.resetAll();
+                        showToast('Reset queue statuses to Queued.');
+                      },
+                    });
+                  }}
                 >
                   Reset Queue
                 </button>
@@ -2123,16 +2369,42 @@ export default function App() {
                     className="btn btn-sm btn-ghost"
                     disabled={stats.selectedCount === 0}
                     title="Remove all checked files from the queue"
-                    onClick={async () => {
-                      const next = await window.batchApi.removeSelected();
-                      setSnapshot(next);
-                      if (next.items.length === 0) {
-                        setBatchProjectPath(null);
+                    onClick={() => {
+                      const checked = snapshot.items.filter((i) => i.selected);
+                      const needsConfirm =
+                        checked.length > 1 ||
+                        checked.some(
+                          (i) => i.edited || i.hasCustomVad || i.hasTranscript || i.manualOverrideCount > 0
+                        );
+                      const doRemove = async () => {
+                        const next = await window.batchApi.removeSelected();
+                        setSnapshot(next);
+                        if (next.items.length === 0) {
+                          setBatchProjectPath(null);
+                          setProjectDirty(false);
+                        }
+                      };
+                      if (!needsConfirm) {
+                        void doRemove();
+                        return;
                       }
+                      setConfirmDialog({
+                        title: `Remove ${checked.length} Checked File${checked.length === 1 ? '' : 's'}?`,
+                        message: `Remove ${checked.length} checked item${checked.length === 1 ? '' : 's'} from the queue (source files on disk are not deleted, but cached transcripts and unsaved edits for removed items will be discarded).`,
+                        confirmLabel: `Remove ${checked.length} File${checked.length === 1 ? '' : 's'}`,
+                        danger: true,
+                        onConfirm: doRemove,
+                      });
                     }}
                   >
-                    Clear Selected{stats.selectedCount > 0 ? ` (${stats.selectedCount})` : ''}
+                    Remove Checked{stats.selectedCount > 0 ? ` (${stats.selectedCount})` : ''}
                   </button>
+                )}
+                {scanning && (
+                  <span className="badge badge-running" style={{ textTransform: 'none' }}>
+                    <RefreshCw size={11} />
+                    <span>Scanning files...</span>
+                  </span>
                 )}
               </div>
 
@@ -2480,8 +2752,9 @@ export default function App() {
                       return (
                         <tr
                           key={item.id}
+                          data-item-id={item.id}
                           className={isSel ? 'selected' : ''}
-                          title="Double-click to open in interactive editor"
+                          title="Double-click or press Enter to open in interactive editor"
                           onClick={() => setSelectedItemId(item.id)}
                           onDoubleClick={() => handleOpenInEditor(item.id)}
                         >
@@ -2532,11 +2805,24 @@ export default function App() {
                             </div>
                           </td>
                           <td className="mono nowrap cell-clip">
-                            {item.status === 'done' && item.trimmedDurationSec !== null ? (
+                            {item.trimmedDurationSec !== null ? (
                               <div>
                                 <div className="truncate">
                                   {formatClockTime(item.durationSec)} →{' '}
-                                  <strong style={{ color: 'var(--kept)' }}>
+                                  <strong
+                                    style={{
+                                      color:
+                                        item.status === 'done'
+                                          ? 'var(--kept)'
+                                          : 'var(--text-primary)',
+                                    }}
+                                    title={
+                                      item.status === 'done'
+                                        ? 'Exported trimmed duration'
+                                        : 'Estimated trimmed duration (preview)'
+                                    }
+                                  >
+                                    {item.status === 'done' ? '' : '~'}
                                     {formatClockTime(item.trimmedDurationSec)}
                                   </strong>
                                 </div>
@@ -2595,7 +2881,7 @@ export default function App() {
                                 <button
                                   className="btn btn-sm"
                                   title="Reveal output in Explorer"
-                                  onClick={() => window.batchApi.showInFolder(item.outputs[0])}
+                                  onClick={() => handleShowInFolderWithFeedback(item.outputs[0])}
                                 >
                                   <FolderOpen size={12} />
                                 </button>
@@ -2635,6 +2921,15 @@ export default function App() {
             <div className="panel-card inspector-card">
               <div className="inspector-header">
                 <div className="row-gap" style={{ minWidth: 0 }}>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-icon btn-sm"
+                    style={{ width: 22, height: 22 }}
+                    title={inspectorCollapsed ? 'Expand File Inspector' : 'Collapse File Inspector'}
+                    onClick={() => setInspectorCollapsed((v) => !v)}
+                  >
+                    {inspectorCollapsed ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+                  </button>
                   <span className="card-heading-inline">File Inspector</span>
                   <span className="sep">·</span>
                   <strong className="truncate">{inspectedItem.fileName}</strong>
@@ -2671,7 +2966,7 @@ export default function App() {
                   <button
                     className="btn btn-sm"
                     onClick={() =>
-                      window.batchApi.showInFolder(
+                      handleShowInFolderWithFeedback(
                         inspectedItem.outputs[0] || inspectedItem.filePath
                       )
                     }
@@ -2682,68 +2977,84 @@ export default function App() {
                 </div>
               </div>
 
-              <div className="timeline-legend-row">
-                <span>
-                  {inspectedItem.timelinePreview
-                    ? `Cut map (${inspectedItem.keptSegmentCount ?? 0} kept speech clips${inspectedItem.fillersCutCount ? ` · ${inspectedItem.fillersCutCount} fillers cut` : ''})`
-                    : 'Cut map will populate once Silero VAD analysis finishes'}
-                </span>
-                <div className="row-gap">
-                  <span className="leg">
-                    <i style={{ background: 'var(--kept)' }} /> Kept
-                  </span>
-                  <span className="leg">
-                    <i style={{ background: 'var(--cut)' }} /> Cut
-                  </span>
-                  <span className="leg">
-                    <i style={{ background: 'var(--warn)' }} /> Filler
-                  </span>
-                </div>
-              </div>
-
-              <MiniTimelineCanvas
-                preview={inspectedItem.timelinePreview}
-                progressPercent={inspectedItem.percent}
-                status={inspectedItem.status}
-                theme={settings.theme}
-              />
-
-              <div className="inspector-cols">
-                <div className="insp-box">
-                  <div className="insp-box-title">Generated Outputs</div>
-                  {inspectedItem.outputs.length === 0 ? (
-                    <div className="muted-note">No outputs written yet.</div>
-                  ) : (
-                    <div className="output-chips">
-                      {inspectedItem.outputs.map((outPath) => {
-                        const base = outPath.split(/[\\/]/).pop() || outPath;
-                        return (
-                          <button
-                            key={outPath}
-                            className="output-chip"
-                            title={outPath}
-                            onClick={() => window.batchApi.showInFolder(outPath)}
-                          >
-                            {base}
-                          </button>
-                        );
-                      })}
+              {!inspectorCollapsed && (
+                <>
+                  <div className="timeline-legend-row">
+                    <span>
+                      {inspectedItem.timelinePreview
+                        ? `Cut map (${inspectedItem.keptSegmentCount ?? 0} kept speech clips${inspectedItem.fillersCutCount ? ` · ${inspectedItem.fillersCutCount} fillers cut` : ''})`
+                        : 'Cut map will populate once Silero VAD analysis finishes'}
+                    </span>
+                    <div className="row-gap">
+                      <span className="leg">
+                        <i style={{ background: 'var(--kept)' }} /> Kept
+                      </span>
+                      <span className="leg">
+                        <i style={{ background: 'var(--cut)' }} /> Cut
+                      </span>
+                      <span className="leg">
+                        <i style={{ background: 'var(--warn)' }} /> Filler
+                      </span>
                     </div>
-                  )}
-                </div>
-                <div className="insp-box">
-                  <div className="insp-box-title">Pipeline Log & Diagnostics</div>
-                  <div className={`insp-log ${inspectedItem.error ? 'txt-err' : ''}`}>
-                    {inspectedItem.log}
                   </div>
-                </div>
-              </div>
+
+                  <MiniTimelineCanvas
+                    preview={inspectedItem.timelinePreview}
+                    progressPercent={inspectedItem.percent}
+                    status={inspectedItem.status}
+                    theme={settings.theme}
+                  />
+
+                  <div className="inspector-cols">
+                    <div className="insp-box">
+                      <div className="insp-box-title">Generated Outputs</div>
+                      {inspectedItem.outputs.length === 0 ? (
+                        <div className="muted-note">No outputs written yet.</div>
+                      ) : (
+                        <div className="output-chips">
+                          {inspectedItem.outputs.map((outPath) => {
+                            const base = outPath.split(/[\\/]/).pop() || outPath;
+                            return (
+                              <button
+                                key={outPath}
+                                className="output-chip"
+                                title={outPath}
+                                onClick={() => handleShowInFolderWithFeedback(outPath)}
+                              >
+                                {base}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                    <div className="insp-box">
+                      <div className="insp-box-title">Pipeline Log & Diagnostics</div>
+                      <div className={`insp-log ${inspectedItem.error ? 'txt-err' : ''}`}>
+                        {inspectedItem.log}
+                      </div>
+                    </div>
+                  </div>
+                </>
+              )}
             </div>
           )}
         </section>
       </div>
 
-      {/* Opening Editor Loading Overlay */}
+          {/* Drag Overlay */}
+          {isDragging && (
+            <div className="drag-overlay">
+              <div className="drag-card">
+                <Upload size={32} style={{ color: 'var(--accent)' }} />
+                <div>Drop files, folders, .ttrim, or .tbatch projects here</div>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Shared Overlays & Modals (Queue + Editor) */}
       {openingEditor && (
         <div className="modal-backdrop">
           <div className="modal-card" style={{ maxWidth: 440 }}>
@@ -2763,17 +3074,6 @@ export default function App() {
         </div>
       )}
 
-      {/* Drag Overlay */}
-      {isDragging && (
-        <div className="drag-overlay">
-          <div className="drag-card">
-            <Upload size={32} style={{ color: 'var(--accent)' }} />
-            <div>Drop files, folders, or .ttrim projects to add to the batch queue</div>
-          </div>
-        </div>
-      )}
-
-      {/* Modals */}
       {showSettingsModal && (
         <SettingsModal
           settings={settings}
@@ -2816,17 +3116,29 @@ export default function App() {
         <CliModal
           config={config}
           sampleInputPath={sampleInputDir}
+          customPresets={settings.customPresets}
           onClose={() => setShowCliModal(false)}
         />
       )}
 
-      {/* Toast */}
+      {showShortcutsModal && (
+        <ShortcutsModal
+          query={shortcutsQuery}
+          onQueryChange={setShortcutsQuery}
+          onClose={() => setShowShortcutsModal(false)}
+        />
+      )}
+
+      {confirmDialog && (
+        <ConfirmModal dialog={confirmDialog} onClose={() => setConfirmDialog(null)} />
+      )}
+
       {toast && (
         <div className={`toast ${toast.isError ? 'toast-err' : ''}`}>
           {toast.isError && <AlertTriangle size={14} />}
           <span>{toast.message}</span>
         </div>
       )}
-    </div>
+    </>
   );
 }

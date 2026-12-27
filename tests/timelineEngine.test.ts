@@ -7,6 +7,7 @@ import {
   computeRetimedWords,
   computeTrimmedDuration,
   computeVadKeptIntervals,
+  findFillerWordIndices,
   generateRetimedSrt,
   resolveBatchOutputPath,
 } from '../src/shared/timelineEngine';
@@ -105,19 +106,53 @@ describe('timelineEngine (batch extensions)', () => {
     expect(flat.targetPath).toBe(path.join('C:\\Out', 'clip_clean.wav'));
   });
 
-  it('builds a CLI preview string reflecting active batch options', () => {
+  it('builds a valid PowerShell CLI preview including custom VAD and --no-cut-fillers', () => {
     const cmd = buildCliCommandPreview({
       ...DEFAULT_BATCH_CONFIG,
       outputDir: 'D:\\Trimmed',
       transcribeEnabled: true,
+      autoCutFillers: false,
       normalizeLoudness: true,
       targetLufs: -16,
       alsoSaveTtrim: true,
     });
-    expect(cmd).toContain('--batch');
+    expect(cmd.startsWith('& ".\\Transcript Trimmer Batch.exe" --batch')).toBe(true);
     expect(cmd).toContain('--output "D:\\Trimmed"');
     expect(cmd).toContain('--transcribe --model "openai/whisper-large-v3-turbo"');
+    expect(cmd).toContain('--no-cut-fillers');
     expect(cmd).toContain('--lufs -16');
     expect(cmd).toContain('--save-ttrim');
+
+    const customCmd = buildCliCommandPreview({
+      ...DEFAULT_BATCH_CONFIG,
+      vadPresetId: 'custom',
+      vadConfig: { ...DEFAULT_VAD_CONFIG, startThreshold: 0.65, minSilenceMs: 325 },
+    });
+    expect(customCmd).not.toContain('--vad-preset custom');
+    expect(customCmd).toContain('--start-threshold 0.65');
+    expect(customCmd).toContain('--min-silence 325');
+  });
+
+  it('findFillerWordIndices matches multi-word phrases and respects editedText', () => {
+    const words: WordToken[] = [
+      { id: 'w1', text: 'Well', start: 0, end: 0.2 },
+      { id: 'w2', text: 'you', start: 0.3, end: 0.45 },
+      { id: 'w3', text: 'know,', start: 0.46, end: 0.65 },
+      { id: 'w4', text: 'actually', editedText: 'um', start: 0.7, end: 0.9 },
+    ];
+    const indices = findFillerWordIndices(words, ['um', 'you know']);
+    expect([...indices].sort()).toEqual([1, 2, 3]);
+  });
+
+  it('emits quoted custom preset name in CLI preview when customPresets are provided', () => {
+    const cmd = buildCliCommandPreview(
+      {
+        ...DEFAULT_BATCH_CONFIG,
+        vadPresetId: 'preset-custom-xyz123',
+      },
+      'C:\\Podcasts',
+      [{ id: 'preset-custom-xyz123', name: 'My Podcast', config: { ...DEFAULT_VAD_CONFIG } }]
+    );
+    expect(cmd).toContain('--vad-preset "My Podcast"');
   });
 });

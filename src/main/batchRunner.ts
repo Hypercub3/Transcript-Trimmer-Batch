@@ -147,10 +147,15 @@ function collectFilesRecursive(
   }
 }
 
-export async function scanInputPaths(
+export interface ScannedInputsResult {
+  items: BatchFileItem[];
+  initialWorkStates: Map<string, ItemWorkState>;
+}
+
+export async function scanInputPathsWithStates(
   inputPaths: string[],
   existingPaths = new Set<string>()
-): Promise<BatchFileItem[]> {
+): Promise<ScannedInputsResult> {
   const discovered: DiscoveredFile[] = [];
   const seen = new Set<string>([...existingPaths].map((p) => p.toLowerCase()));
 
@@ -185,6 +190,7 @@ export async function scanInputPaths(
   }
 
   const results: BatchFileItem[] = new Array(discovered.length);
+  const initialWorkStates = new Map<string, ItemWorkState>();
   let cursor = 0;
 
   const probeWorker = async () => {
@@ -193,6 +199,7 @@ export async function scanInputPaths(
       const d = discovered[idx];
       const ext = path.extname(d.filePath).slice(1).toUpperCase();
       const fileName = path.basename(d.filePath);
+      const itemId = `item-${crypto.randomBytes(6).toString('hex')}`;
       let durationSec = 0;
       let fileSizeBytes = 0;
       let stage = d.isProject ? 'Queued (.ttrim project)' : 'Queued';
@@ -205,6 +212,10 @@ export async function scanInputPaths(
       let wordEditCount = 0;
       let hasTranscript = false;
       let cachedVad = false;
+      let trimmedDurationSec: number | null = null;
+      let keptSegmentCount: number | null = null;
+      let fillersCutCount = 0;
+      let timelinePreview: BatchFileItem['timelinePreview'] = null;
 
       try {
         const stat = await fs.promises.stat(d.filePath);
@@ -219,10 +230,53 @@ export async function scanInputPaths(
               : 0);
           hasCustomVad = true;
           customVadConfig = { ...proj.vadConfig };
-          manualOverrideCount = proj.manualOverrides?.length ?? 0;
-          wordEditCount = Object.keys(extractWordEdits(proj.transcript)).length;
+          const manualOverrides = proj.manualOverrides ?? [];
+          const wordEdits = extractWordEdits(proj.transcript);
+          manualOverrideCount = manualOverrides.length;
+          wordEditCount = Object.keys(wordEdits).length;
           hasTranscript = Boolean(proj.transcript && proj.transcript.words.length > 0);
           cachedVad = Boolean(proj.vadAnalysis);
+
+          // Hydrate work state & cut-map preview immediately so .ttrim isn't decompressed twice
+          initialWorkStates.set(itemId, {
+            sourceFilePath: proj.sourceFilePath,
+            vad: proj.vadAnalysis,
+            waveform: proj.waveform,
+            transcript: proj.transcript,
+            manualOverrides,
+            wordEdits,
+            fillerWords: proj.fillerWords ?? null,
+            transcribeOptions: proj.transcribeOptions ?? null,
+            durationSec,
+            hasCustomVad: true,
+            customVadConfig: { ...proj.vadConfig },
+            projectPath: d.filePath,
+          });
+
+          if (durationSec > 0 && proj.vadAnalysis) {
+            const kept = computeEffectiveKeptIntervals(
+              durationSec,
+              proj.vadAnalysis,
+              proj.vadConfig,
+              manualOverrides,
+              proj.transcript?.words ?? []
+            );
+            const fillerIntervals = manualOverrides
+              .filter((o) => o.action === 'cut' && o.reason === 'filler')
+              .map((o) => ({ start: o.start, end: o.end }));
+            keptSegmentCount = kept.length;
+            fillersCutCount = fillerIntervals.length;
+            trimmedDurationSec = computeTrimmedDuration(
+              kept,
+              Math.max(0, proj.vadConfig.crossfadeMs) / 1000
+            );
+            timelinePreview = {
+              duration: durationSec,
+              keptIntervals: kept,
+              fillerIntervals,
+            };
+          }
+
           log = `Project source: ${proj.sourceFileName} (${manualOverrideCount} manual overrides, ${hasTranscript ? `${proj.transcript!.words.length} words` : 'no transcript'}).`;
         } else {
           const info = await probeMedia(d.filePath);
@@ -235,7 +289,7 @@ export async function scanInputPaths(
       }
 
       results[idx] = {
-        id: `item-${crypto.randomBytes(6).toString('hex')}`,
+        id: itemId,
         filePath: d.filePath,
         fileName,
         relativeDir: d.relativeDir,
@@ -247,11 +301,11 @@ export async function scanInputPaths(
         status: 'queued',
         stage,
         percent: 0,
-        trimmedDurationSec: null,
-        keptSegmentCount: null,
-        fillersCutCount: 0,
+        trimmedDurationSec,
+        keptSegmentCount,
+        fillersCutCount,
         outputs: [],
-        timelinePreview: null,
+        timelinePreview,
         log,
         error: null,
         cachedVad,
@@ -271,7 +325,15 @@ export async function scanInputPaths(
     Array.from({ length: Math.min(4, Math.max(1, discovered.length)) }, () => probeWorker())
   );
 
-  return results;
+  return { items: results, initialWorkStates };
+}
+
+export async function scanInputPaths(
+  inputPaths: string[],
+  existingPaths = new Set<string>()
+): Promise<BatchFileItem[]> {
+  const { items } = await scanInputPathsWithStates(inputPaths, existingPaths);
+  return items;
 }
 
 export interface BatchRunnerOptions {
@@ -424,13 +486,20 @@ export class BatchRunner {
     this.emit();
   }
 
-  addItems(newItems: BatchFileItem[]): BatchFileItem[] {
+  addItems(
+    newItems: BatchFileItem[],
+    initialWorkStates?: Map<string, ItemWorkState>
+  ): BatchFileItem[] {
     const existing = new Set(this.items.map((i) => i.filePath.toLowerCase()));
     const added: BatchFileItem[] = [];
     for (const item of newItems) {
       if (!existing.has(item.filePath.toLowerCase())) {
         existing.add(item.filePath.toLowerCase());
         this.items.push(item);
+        const st = initialWorkStates?.get(item.id);
+        if (st) {
+          this.workStates.set(item.id, st);
+        }
         added.push(item);
       }
     }
@@ -518,6 +587,23 @@ export class BatchRunner {
       item.outputs = [];
     }
     this.emit();
+  }
+
+  resetSelectedToQueued(): number {
+    if (this.running) return 0;
+    let count = 0;
+    for (const item of this.items) {
+      if (!item.selected) continue;
+      if (item.status === 'done' || item.status === 'skipped' || item.status === 'warning') {
+        item.status = 'queued';
+        item.error = null;
+        item.stage = item.cachedVad ? 'Queued (VAD cached)' : 'Queued';
+        item.percent = 0;
+        count++;
+      }
+    }
+    if (count > 0) this.emit();
+    return count;
   }
 
   /**
@@ -868,9 +954,78 @@ export class BatchRunner {
     }
   }
 
-  async start(config: BatchJobConfig): Promise<BatchRunnerSnapshot> {
+  private async runWorkerPool(
+    queue: BatchFileItem[],
+    maxWorkers: number,
+    workerFn: (item: BatchFileItem, signal: AbortSignal) => Promise<void>,
+    labels: { cancelLog: string; failPrefix: string; vadCacheHint: string }
+  ): Promise<BatchRunnerSnapshot> {
+    this.running = true;
+    this.paused = false;
+    this.activeWorkers = 0;
+    this.abortController = new AbortController();
+    const signal = this.abortController.signal;
+    this.emit();
+
+    let nextIdx = 0;
+
+    const runWorkerLoop = async () => {
+      while (nextIdx < queue.length) {
+        await this.waitIfPaused(signal);
+        if (signal.aborted) break;
+
+        const item = queue[nextIdx++];
+        if (!item) break;
+
+        this.activeWorkers++;
+        this.emit();
+
+        try {
+          await workerFn(item, signal);
+        } catch (err) {
+          if (isAbortError(err) || signal.aborted) {
+            item.status = 'cancelled';
+            item.stage = 'Cancelled';
+            item.log = labels.cancelLog;
+          } else {
+            const msg = err instanceof Error ? err.message : String(err);
+            item.status = 'failed';
+            item.error = msg;
+            item.stage = msg.slice(0, 64);
+            item.log = `${labels.failPrefix}: ${msg}${item.cachedVad ? labels.vadCacheHint : ''}`;
+            this.opts.onLog?.(`[FAIL] ${item.fileName}: ${msg}`);
+          }
+        } finally {
+          this.activeWorkers = Math.max(0, this.activeWorkers - 1);
+          this.emit();
+        }
+      }
+    };
+
+    try {
+      await Promise.all(
+        Array.from({ length: Math.min(maxWorkers, queue.length) }, () => runWorkerLoop())
+      );
+    } finally {
+      this.running = false;
+      this.paused = false;
+      this.abortController = null;
+      this.emit();
+    }
+
+    return this.getSnapshot();
+  }
+
+  async start(
+    config: BatchJobConfig,
+    opts?: { rerunCompleted?: boolean }
+  ): Promise<BatchRunnerSnapshot> {
     if (this.running) {
       return this.getSnapshot();
+    }
+
+    if (opts?.rerunCompleted) {
+      this.resetSelectedToQueued();
     }
 
     const queue = this.items.filter(
@@ -901,61 +1056,17 @@ export class BatchRunner {
       item.percent = item.cachedVad ? 30 : 0;
     }
 
-    this.running = true;
-    this.paused = false;
-    this.activeWorkers = 0;
-    this.abortController = new AbortController();
-    const signal = this.abortController.signal;
-    this.emit();
-
     const maxWorkers = Math.max(1, Math.min(4, Math.round(config.maxWorkers || 2)));
-    let nextIdx = 0;
-
-    const runWorkerLoop = async () => {
-      while (nextIdx < queue.length) {
-        await this.waitIfPaused(signal);
-        if (signal.aborted) break;
-
-        const item = queue[nextIdx++];
-        if (!item) break;
-
-        this.activeWorkers++;
-        this.emit();
-
-        try {
-          await this.processItem(item, config, maxWorkers, signal);
-        } catch (err) {
-          if (isAbortError(err) || signal.aborted) {
-            item.status = 'cancelled';
-            item.stage = 'Cancelled';
-            item.log = 'Cancelled by user.';
-          } else {
-            const msg = err instanceof Error ? err.message : String(err);
-            item.status = 'failed';
-            item.error = msg;
-            item.stage = msg.slice(0, 64);
-            item.log = `Failed: ${msg}${item.cachedVad ? ' (Silero VAD cached — retry will resume without re-running VAD.)' : ''}`;
-            this.opts.onLog?.(`[FAIL] ${item.fileName}: ${msg}`);
-          }
-        } finally {
-          this.activeWorkers = Math.max(0, this.activeWorkers - 1);
-          this.emit();
-        }
+    return this.runWorkerPool(
+      queue,
+      maxWorkers,
+      (item, signal) => this.processItem(item, config, maxWorkers, signal),
+      {
+        cancelLog: 'Cancelled by user.',
+        failPrefix: 'Failed',
+        vadCacheHint: ' (Silero VAD cached — retry will resume without re-running VAD.)',
       }
-    };
-
-    try {
-      await Promise.all(
-        Array.from({ length: Math.min(maxWorkers, queue.length) }, () => runWorkerLoop())
-      );
-    } finally {
-      this.running = false;
-      this.paused = false;
-      this.abortController = null;
-      this.emit();
-    }
-
-    return this.getSnapshot();
+    );
   }
 
   /**
@@ -986,61 +1097,17 @@ export class BatchRunner {
       item.percent = item.cachedVad ? 30 : 0;
     }
 
-    this.running = true;
-    this.paused = false;
-    this.activeWorkers = 0;
-    this.abortController = new AbortController();
-    const signal = this.abortController.signal;
-    this.emit();
-
     const maxWorkers = Math.max(1, Math.min(4, Math.round(config.maxWorkers || 2)));
-    let nextIdx = 0;
-
-    const runWorkerLoop = async () => {
-      while (nextIdx < queue.length) {
-        await this.waitIfPaused(signal);
-        if (signal.aborted) break;
-
-        const item = queue[nextIdx++];
-        if (!item) break;
-
-        this.activeWorkers++;
-        this.emit();
-
-        try {
-          await this.transcribeSingleItem(item, config, apiKey, maxWorkers, signal);
-        } catch (err) {
-          if (isAbortError(err) || signal.aborted) {
-            item.status = 'cancelled';
-            item.stage = 'Cancelled';
-            item.log = 'Transcription cancelled by user.';
-          } else {
-            const msg = err instanceof Error ? err.message : String(err);
-            item.status = 'failed';
-            item.error = msg;
-            item.stage = msg.slice(0, 64);
-            item.log = `Transcription failed: ${msg}${item.cachedVad ? ' (Silero VAD cached — retry will skip VAD.)' : ''}`;
-            this.opts.onLog?.(`[FAIL] ${item.fileName}: ${msg}`);
-          }
-        } finally {
-          this.activeWorkers = Math.max(0, this.activeWorkers - 1);
-          this.emit();
-        }
+    return this.runWorkerPool(
+      queue,
+      maxWorkers,
+      (item, signal) => this.transcribeSingleItem(item, config, apiKey, maxWorkers, signal),
+      {
+        cancelLog: 'Transcription cancelled by user.',
+        failPrefix: 'Transcription failed',
+        vadCacheHint: ' (Silero VAD cached — retry will skip VAD.)',
       }
-    };
-
-    try {
-      await Promise.all(
-        Array.from({ length: Math.min(maxWorkers, queue.length) }, () => runWorkerLoop())
-      );
-    } finally {
-      this.running = false;
-      this.paused = false;
-      this.abortController = null;
-      this.emit();
-    }
-
-    return this.getSnapshot();
+    );
   }
 
   private async transcribeSingleItem(
@@ -1238,6 +1305,17 @@ export class BatchRunner {
     item.outputs = [];
     this.emit();
 
+    if (config.workflowMode === 'prep-ttrim' && item.isProject) {
+      item.status = 'skipped';
+      item.stage = 'Skipped (already .ttrim)';
+      item.percent = 100;
+      item.outputs = [item.filePath];
+      item.log =
+        'Already a .ttrim project; skipped in Prep .ttrim mode. Switch to Batch Export .ttrim to render audio.';
+      this.opts.onLog?.(`[SKIP] ${item.fileName} -> already a .ttrim project`);
+      return;
+    }
+
     if (config.workflowMode === 'export-ttrim' || item.isProject) {
       await this.processProjectExportItem(item, config, signal);
       return;
@@ -1299,7 +1377,21 @@ export class BatchRunner {
       }
       audioTargetPath = audioRes.targetPath;
       if (config.alsoSaveTtrim) {
-        ttrimTargetPath = path.join(path.dirname(audioTargetPath), `${baseName}.ttrim`);
+        const ttrimCompanionRes = resolveBatchOutputPath({
+          outputRootDir: config.outputDir,
+          sourceDir,
+          relativeDir: item.relativeDir,
+          baseName,
+          extension: '.ttrim',
+          namingPattern: '{name}',
+          preserveSubfolders: config.preserveSubfolders,
+          collisionPolicy: effectiveCollision,
+          existsSync: fs.existsSync,
+          joinPath: path.join,
+        });
+        if (!ttrimCompanionRes.skipped) {
+          ttrimTargetPath = ttrimCompanionRes.targetPath;
+        }
       }
     }
 

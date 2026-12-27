@@ -39,7 +39,10 @@ export interface BatchElectronApi {
   resetAll: () => Promise<BatchRunnerSnapshot>;
   resetItemVad: (itemId: string, batchVadConfig: VadConfig) => Promise<BatchRunnerSnapshot>;
   recomputeInherited: (batchVadConfig: VadConfig) => Promise<BatchRunnerSnapshot>;
-  startBatch: (config: BatchJobConfig) => Promise<BatchRunnerSnapshot>;
+  startBatch: (
+    config: BatchJobConfig,
+    opts?: { rerunCompleted?: boolean }
+  ) => Promise<BatchRunnerSnapshot>;
   transcribeAll: (config: BatchJobConfig) => Promise<BatchRunnerSnapshot>;
   pauseBatch: () => Promise<BatchRunnerSnapshot>;
   resumeBatch: () => Promise<BatchRunnerSnapshot>;
@@ -87,6 +90,7 @@ export interface BatchElectronApi {
     vad: VadAnalysisData | null;
     options: TranscribeOptions;
   }) => Promise<TranscriptData>;
+  cancelEditorTranscribe: () => Promise<void>;
   saveProjectDialog: (defaultName: string) => Promise<string | null>;
   saveProject: (filePath: string, data: ProjectFileData) => Promise<void>;
   chooseExportPath: (defaultName: string, format: string) => Promise<string | null>;
@@ -96,6 +100,7 @@ export interface BatchElectronApi {
     options: ExportOptions;
     transcript: TranscriptData | null;
   }) => Promise<ExportResult>;
+  cancelEditorExport: () => Promise<void>;
   listSttModels: () => Promise<{
     models: OpenRouterSttModel[];
     fromLiveCatalog: boolean;
@@ -112,8 +117,8 @@ export interface BatchElectronApi {
     lastBatchConfig?: Partial<BatchJobConfig>;
     lastSingleExportPrefs?: SingleExportPreferences;
   }) => Promise<AppSettings>;
-  showInFolder: (filePath: string) => Promise<void>;
-  openPath: (targetPath: string) => Promise<void>;
+  showInFolder: (filePath: string) => Promise<{ opened: boolean; error?: string }>;
+  openPath: (targetPath: string) => Promise<{ opened: boolean; error?: string }>;
   onBatchUpdate: (cb: (snapshot: BatchRunnerSnapshot) => void) => () => void;
   onEditorLoadProgress: (cb: (payload: { percent: number; message: string }) => void) => () => void;
   onEditorTranscribeProgress: (cb: (payload: TranscribeProgress) => void) => () => void;
@@ -141,7 +146,7 @@ const api: BatchElectronApi = {
     ipcRenderer.invoke('batch:resetItemVad', { itemId, batchVadConfig }),
   recomputeInherited: (batchVadConfig) =>
     ipcRenderer.invoke('batch:recomputeInherited', batchVadConfig),
-  startBatch: (config) => ipcRenderer.invoke('batch:start', config),
+  startBatch: (config, opts) => ipcRenderer.invoke('batch:start', config, opts),
   transcribeAll: (config) => ipcRenderer.invoke('batch:transcribeAll', config),
   pauseBatch: () => ipcRenderer.invoke('batch:pause'),
   resumeBatch: () => ipcRenderer.invoke('batch:resume'),
@@ -162,11 +167,13 @@ const api: BatchElectronApi = {
   openItemInEditor: (itemId) => ipcRenderer.invoke('editor:openItem', itemId),
   saveEditorState: (patch) => ipcRenderer.invoke('editor:saveState', patch),
   transcribeInEditor: (params) => ipcRenderer.invoke('editor:transcribe', params),
+  cancelEditorTranscribe: () => ipcRenderer.invoke('editor:cancelTranscribe'),
   saveProjectDialog: (defaultName) => ipcRenderer.invoke('editor:saveProjectDialog', defaultName),
   saveProject: (filePath, data) => ipcRenderer.invoke('editor:saveProject', { filePath, data }),
   chooseExportPath: (defaultName, format) =>
     ipcRenderer.invoke('editor:chooseExportPath', { defaultName, format }),
   runSingleExport: (params) => ipcRenderer.invoke('editor:runExport', params),
+  cancelEditorExport: () => ipcRenderer.invoke('editor:cancelExport'),
   listSttModels: () => ipcRenderer.invoke('openrouter:listModels'),
   getSettings: () => ipcRenderer.invoke('settings:get'),
   setApiKey: (apiKey) => ipcRenderer.invoke('settings:setApiKey', apiKey),

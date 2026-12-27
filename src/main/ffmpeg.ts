@@ -99,6 +99,56 @@ export function getCacheDir(): string {
   return dir;
 }
 
+const DEFAULT_PLAYBACK_CACHE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
+const DEFAULT_PLAYBACK_CACHE_MAX_BYTES = 512 * 1024 * 1024; // 512 MB
+
+/**
+ * Evict stale or oversized cached `playback-*` WAV/M4A files so neither %TEMP%
+ * nor portable `./data/cache` grows unbounded across sessions.
+ */
+export async function prunePlaybackCache(
+  maxAgeMs = DEFAULT_PLAYBACK_CACHE_MAX_AGE_MS,
+  maxTotalBytes = DEFAULT_PLAYBACK_CACHE_MAX_BYTES,
+  preservePath?: string
+): Promise<void> {
+  try {
+    const dir = getCacheDir();
+    const entries = await fs.promises.readdir(dir, { withFileTypes: true });
+    const now = Date.now();
+    const preserved = preservePath ? path.resolve(preservePath).toLowerCase() : null;
+
+    const files: Array<{ fullPath: string; size: number; mtimeMs: number }> = [];
+    for (const entry of entries) {
+      if (!entry.isFile() || !entry.name.startsWith('playback-')) continue;
+      const fullPath = path.join(dir, entry.name);
+      if (preserved && path.resolve(fullPath).toLowerCase() === preserved) continue;
+      try {
+        const st = await fs.promises.stat(fullPath);
+        if (now - st.mtimeMs > maxAgeMs) {
+          await fs.promises.unlink(fullPath).catch(() => {});
+        } else {
+          files.push({ fullPath, size: st.size, mtimeMs: st.mtimeMs });
+        }
+      } catch {
+        // ignore raced files
+      }
+    }
+
+    let totalBytes = files.reduce((acc, f) => acc + f.size, 0);
+    if (totalBytes <= maxTotalBytes) return;
+
+    // Delete oldest files first until under budget
+    files.sort((a, b) => a.mtimeMs - b.mtimeMs);
+    for (const f of files) {
+      if (totalBytes <= maxTotalBytes) break;
+      await fs.promises.unlink(f.fullPath).catch(() => {});
+      totalBytes -= f.size;
+    }
+  } catch {
+    // ignore cache cleanup failures
+  }
+}
+
 export async function probeMedia(filePath: string): Promise<MediaInfo> {
   const ffprobe = getFfprobePath();
   if (!ffprobe) {
@@ -185,6 +235,8 @@ export async function ensurePlaybackFile(
   const outPath = path.join(getCacheDir(), `playback-${hash}${outExt}`);
 
   if (fs.existsSync(outPath)) {
+    const now = new Date();
+    fs.promises.utimes(outPath, now, now).catch(() => {});
     return outPath;
   }
 
@@ -193,6 +245,7 @@ export async function ensurePlaybackFile(
     : ['-y', '-v', 'error', '-i', filePath, '-vn', '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart', outPath];
 
   await execFileAsync(ffmpeg, args, { maxBuffer: 10 * 1024 * 1024 });
+  prunePlaybackCache(undefined, undefined, outPath).catch(() => {});
   return outPath;
 }
 
@@ -603,8 +656,11 @@ export async function exportTrimmedAudio(
         const scriptPath = path.join(workDir, `filter-${b}.txt`);
         await fs.promises.writeFile(scriptPath, script, 'utf8');
 
+        const batchBasePct = (b / (batchCount + 1)) * 80;
+        const batchSpanPct = (1 / (batchCount + 1)) * 80;
+
         onProgress?.({
-          percent: Math.round((b / (batchCount + 1)) * 80),
+          percent: Math.round(batchBasePct),
           message: `Rendering segment batch ${b + 1}/${batchCount}...`,
         });
 
@@ -625,7 +681,12 @@ export async function exportTrimmedAudio(
             batchOut,
           ],
           batchDur,
-          undefined,
+          (frac) => {
+            onProgress?.({
+              percent: Math.round(batchBasePct + frac * batchSpanPct),
+              message: `Rendering segment batch ${b + 1}/${batchCount} (${Math.round(frac * 100)}%)...`,
+            });
+          },
           signal
         );
 
