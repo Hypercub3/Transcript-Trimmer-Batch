@@ -363,6 +363,7 @@ export interface AppSettings {
   lastModel: string;
   theme: 'dark' | 'light';
   startupBehavior: StartupBehavior;
+  autoAnalyzeVadOnAdd: boolean;
   lastBatchConfig?: Partial<BatchJobConfig>;
   lastSingleExportPrefs?: SingleExportPreferences;
 }

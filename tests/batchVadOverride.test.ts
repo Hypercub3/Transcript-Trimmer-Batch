@@ -158,4 +158,64 @@ describe('BatchRunner per-file VAD override & edit state', () => {
     expect(snap.items.find((i) => i.id === 'proj')!.status).toBe('queued');
     expect(snap.items.find((i) => i.id === 'done-item')!.status).toBe('done');
   });
+
+  it('supports batch custom VAD presets, filler cuts, phrase cuts, and item removal by ID', () => {
+    const runner = new BatchRunner({ getApiKey: () => null });
+    const itemA = makeMockItem('a', 'done');
+    const itemB = makeMockItem('b', 'done');
+    runner.setItems([itemA, itemB]);
+
+    const vad = makeMockVad();
+    runner.saveEditorState({
+      itemId: 'a',
+      vad,
+      waveform: null,
+      transcript: {
+        model: 'test',
+        diarized: false,
+        estimatedWordTimings: false,
+        createdAt: '2026-01-01T00:00:00Z',
+        words: [
+          { id: 'w1', text: 'Um', start: 0.6, end: 0.8 },
+          { id: 'w2', text: 'you', start: 1.0, end: 1.2 },
+          { id: 'w3', text: 'know,', start: 1.2, end: 1.5 },
+          { id: 'w4', text: 'hello', start: 2.3, end: 2.8 },
+        ],
+        segments: [],
+      },
+      manualOverrides: [],
+      wordEdits: {},
+      fillerWords: ['um'],
+      hasCustomVad: false,
+      customVadConfig: null,
+      effectiveVadConfig: { ...DEFAULT_VAD_CONFIG },
+      projectPath: null,
+      markEdited: false,
+    });
+
+    // Apply a custom VAD preset to both items at once
+    const tightVad: VadConfig = { ...DEFAULT_VAD_CONFIG, startThreshold: 0.35, endThreshold: 0.25 };
+    let snap = runner.applyCustomVadToItems(['a', 'b'], tightVad, 'Tight');
+    expect(snap.items.every((i) => i.hasCustomVad && i.status === 'queued')).toBe(true);
+
+    // Apply filler cuts across selection
+    const fillerRes = runner.applyFillerCutsToItems(['a', 'b'], ['um'], DEFAULT_VAD_CONFIG);
+    expect(fillerRes.filesUpdated).toBe(1);
+    expect(fillerRes.wordsCut).toBe(1);
+    expect(fillerRes.snapshot.items.find((i) => i.id === 'a')!.fillersCutCount).toBe(1);
+
+    // Count & cut a multi-word phrase across selection
+    const countRes = runner.countPhraseMatchesInItems(['a', 'b'], 'you know');
+    expect(countRes).toEqual({ matchedFiles: 1, matchedWords: 2 });
+
+    const cutRes = runner.cutPhraseInItems(['a', 'b'], 'you know', DEFAULT_VAD_CONFIG);
+    expect(cutRes.filesUpdated).toBe(1);
+    expect(cutRes.wordsCut).toBe(2);
+    expect(cutRes.snapshot.items.find((i) => i.id === 'a')!.manualOverrideCount).toBe(3);
+
+    // Remove item B by ID
+    runner.removeItems(['b']);
+    snap = runner.getSnapshot();
+    expect(snap.items.map((i) => i.id)).toEqual(['a']);
+  });
 });

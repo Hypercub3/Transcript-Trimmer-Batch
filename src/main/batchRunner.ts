@@ -24,6 +24,7 @@ import {
   computeEffectiveKeptIntervals,
   computeRetimedWords,
   computeTrimmedDuration,
+  findFillerWordIndices,
   formatDurationHuman,
   generateRetimedJson,
   generateRetimedSrt,
@@ -590,6 +591,41 @@ export class BatchRunner {
     this.emit();
   }
 
+  removeItems(itemIds: string[]): void {
+    if (this.running || itemIds.length === 0) return;
+    const idSet = new Set(itemIds);
+    const removedIds = new Set(
+      this.items.filter((i) => idSet.has(i.id) && i.status !== 'running').map((i) => i.id)
+    );
+    if (removedIds.size === 0) return;
+    this.items = this.items.filter((i) => !removedIds.has(i.id));
+    for (const id of removedIds) this.workStates.delete(id);
+    this.emit();
+  }
+
+  resetItemsToQueued(itemIds: string[]): number {
+    if (this.running || itemIds.length === 0) return 0;
+    const idSet = new Set(itemIds);
+    let count = 0;
+    for (const item of this.items) {
+      if (!idSet.has(item.id) || item.status === 'running') continue;
+      item.status = 'queued';
+      item.error = null;
+      item.stage = item.edited
+        ? 'Edited · ready to export'
+        : item.cachedVad
+          ? 'Queued (VAD cached)'
+          : item.isProject
+            ? 'Queued (.ttrim project)'
+            : 'Queued';
+      item.percent = 0;
+      item.outputs = [];
+      count++;
+    }
+    if (count > 0) this.emit();
+    return count;
+  }
+
   resetFailedToQueued(): number {
     let count = 0;
     for (const item of this.items) {
@@ -857,30 +893,254 @@ export class BatchRunner {
   }
 
   /**
-   * Re-attach a file with a custom VAD override back to inheriting the Batch sidebar default.
+   * Re-attach one or more files with a custom VAD override back to inheriting the Batch sidebar default.
    */
   resetItemVadToBatch(itemId: string, batchVadConfig: VadConfig): BatchRunnerSnapshot {
-    const item = this.items.find((i) => i.id === itemId);
-    if (!item || item.status === 'running') return this.getSnapshot();
+    return this.resetItemsVadToBatch([itemId], batchVadConfig);
+  }
 
-    const state = this.workStates.get(itemId);
-    if (state) {
-      state.hasCustomVad = false;
-      state.customVadConfig = null;
+  resetItemsVadToBatch(itemIds: string[], batchVadConfig: VadConfig): BatchRunnerSnapshot {
+    if (itemIds.length === 0) return this.getSnapshot();
+    const idSet = new Set(itemIds);
+    let changed = false;
+
+    for (const item of this.items) {
+      if (!idSet.has(item.id) || item.status === 'running') continue;
+      const state = this.workStates.get(item.id);
+      if (state) {
+        state.hasCustomVad = false;
+        state.customVadConfig = null;
+      }
+      item.hasCustomVad = false;
+      item.customVadConfig = null;
+
+      this.recomputeItemPreview(item, batchVadConfig);
+      if (item.status === 'done' || item.status === 'skipped' || item.status === 'warning') {
+        item.edited = true;
+        item.status = 'queued';
+        item.stage = 'Edited · inherits Batch VAD';
+        item.percent = 0;
+      }
+      changed = true;
     }
-    item.hasCustomVad = false;
-    item.customVadConfig = null;
 
-    this.recomputeItemPreview(item, batchVadConfig);
-    if (item.status === 'done' || item.status === 'skipped' || item.status === 'warning') {
-      item.edited = true;
-      item.status = 'queued';
-      item.stage = 'Edited · inherits Batch VAD';
-      item.percent = 0;
-    }
-
-    this.emit();
+    if (changed) this.emit();
     return this.getSnapshot();
+  }
+
+  /**
+   * Pin a custom VAD configuration onto one or more queue items (protecting them from Batch VAD changes).
+   */
+  applyCustomVadToItems(
+    itemIds: string[],
+    vadConfig: VadConfig,
+    presetName?: string
+  ): BatchRunnerSnapshot {
+    if (this.running || itemIds.length === 0) return this.getSnapshot();
+    const idSet = new Set(itemIds);
+    let changed = false;
+
+    for (const item of this.items) {
+      if (!idSet.has(item.id) || item.status === 'running') continue;
+      const clonedVad: VadConfig = { ...vadConfig };
+      const state = this.workStates.get(item.id);
+      if (state) {
+        state.hasCustomVad = true;
+        state.customVadConfig = clonedVad;
+      }
+      item.hasCustomVad = true;
+      item.customVadConfig = clonedVad;
+
+      this.recomputeItemPreview(item, clonedVad);
+      if (item.status === 'done' || item.status === 'skipped' || item.status === 'warning') {
+        item.edited = true;
+        item.status = 'queued';
+        item.stage = presetName ? `Custom VAD (${presetName}) · ready` : 'Custom VAD · ready';
+        item.percent = 0;
+      }
+      changed = true;
+    }
+
+    if (changed) this.emit();
+    return this.getSnapshot();
+  }
+
+  /**
+   * Apply filler-word cut overrides across one or more transcribed queue items.
+   */
+  applyFillerCutsToItems(
+    itemIds: string[],
+    fillerWords: string[],
+    batchVadConfig: VadConfig
+  ): { filesUpdated: number; wordsCut: number; snapshot: BatchRunnerSnapshot } {
+    if (this.running || itemIds.length === 0) {
+      return { filesUpdated: 0, wordsCut: 0, snapshot: this.getSnapshot() };
+    }
+    const idSet = new Set(itemIds);
+    let filesUpdated = 0;
+    let wordsCut = 0;
+
+    for (const item of this.items) {
+      if (!idSet.has(item.id) || item.status === 'running') continue;
+      const state = this.workStates.get(item.id);
+      if (!state?.transcript || state.transcript.words.length === 0) continue;
+
+      const totalDuration = state.durationSec || item.durationSec;
+      if (totalDuration <= 0) continue;
+
+      const effectiveTranscript = applyWordEdits(state.transcript, state.wordEdits);
+      const { overrides, matchedWordCount } = buildFillerWordOverrides(
+        effectiveTranscript?.words ?? [],
+        fillerWords,
+        totalDuration
+      );
+
+      const nonFillerOverrides = state.manualOverrides.filter((o) => o.reason !== 'filler');
+      state.manualOverrides = [...nonFillerOverrides, ...overrides];
+      state.fillerWords = [...fillerWords];
+
+      item.manualOverrideCount = state.manualOverrides.length;
+      item.fillersCutCount = overrides.length;
+      this.recomputeItemPreview(item, batchVadConfig);
+
+      if (matchedWordCount > 0 || nonFillerOverrides.length !== state.manualOverrides.length) {
+        item.edited = true;
+        if (item.status === 'done' || item.status === 'skipped' || item.status === 'warning') {
+          item.status = 'queued';
+          item.percent = 0;
+          item.stage = `Edited (${matchedWordCount} filler${matchedWordCount === 1 ? '' : 's'} cut)`;
+        }
+        filesUpdated++;
+        wordsCut += matchedWordCount;
+      }
+    }
+
+    if (filesUpdated > 0) this.emit();
+    return { filesUpdated, wordsCut, snapshot: this.getSnapshot() };
+  }
+
+  /**
+   * Count matches for a word or multi-word phrase across the specified transcribed queue items.
+   */
+  countPhraseMatchesInItems(
+    itemIds: string[],
+    phrase: string
+  ): { matchedFiles: number; matchedWords: number } {
+    const cleanPhrase = phrase.trim();
+    if (!cleanPhrase || itemIds.length === 0) {
+      return { matchedFiles: 0, matchedWords: 0 };
+    }
+    const idSet = new Set(itemIds);
+    let matchedFiles = 0;
+    let matchedWords = 0;
+
+    for (const item of this.items) {
+      if (!idSet.has(item.id)) continue;
+      const state = this.workStates.get(item.id);
+      if (!state?.transcript || state.transcript.words.length === 0) continue;
+      const effectiveTranscript = applyWordEdits(state.transcript, state.wordEdits);
+      const indices = findFillerWordIndices(effectiveTranscript?.words ?? [], [cleanPhrase]);
+      if (indices.size > 0) {
+        matchedFiles++;
+        matchedWords += indices.size;
+      }
+    }
+
+    return { matchedFiles, matchedWords };
+  }
+
+  /**
+   * Cut all occurrences of a word or multi-word phrase across the specified transcribed queue items.
+   */
+  cutPhraseInItems(
+    itemIds: string[],
+    phrase: string,
+    batchVadConfig: VadConfig
+  ): { filesUpdated: number; wordsCut: number; snapshot: BatchRunnerSnapshot } {
+    const cleanPhrase = phrase.trim();
+    if (this.running || !cleanPhrase || itemIds.length === 0) {
+      return { filesUpdated: 0, wordsCut: 0, snapshot: this.getSnapshot() };
+    }
+    const idSet = new Set(itemIds);
+    let filesUpdated = 0;
+    let wordsCut = 0;
+
+    for (const item of this.items) {
+      if (!idSet.has(item.id) || item.status === 'running') continue;
+      const state = this.workStates.get(item.id);
+      if (!state?.transcript || state.transcript.words.length === 0) continue;
+
+      const totalDuration = state.durationSec || item.durationSec;
+      if (totalDuration <= 0) continue;
+
+      const effectiveTranscript = applyWordEdits(state.transcript, state.wordEdits);
+      const words = effectiveTranscript?.words ?? [];
+      const indices = findFillerWordIndices(words, [cleanPhrase]);
+      if (indices.size === 0) continue;
+
+      const sortedWords = [...indices]
+        .sort((a, b) => a - b)
+        .map((idx) => words[idx]);
+
+      const added: ManualOverride[] = [];
+      for (let i = 0; i < sortedWords.length; i++) {
+        const w = sortedWords[i];
+        const start = Math.max(0, w.start - 0.015);
+        const end = Math.min(totalDuration, w.end + 0.015);
+        const alreadyExists = state.manualOverrides.some(
+          (o) =>
+            o.action === 'cut' &&
+            Math.abs(o.start - start) < 0.01 &&
+            Math.abs(o.end - end) < 0.01
+        );
+        if (!alreadyExists) {
+          added.push({
+            id: `search-${Date.now().toString(36)}-${i}-${Math.round(w.start * 1000)}`,
+            start,
+            end,
+            action: 'cut',
+            reason: 'search',
+          });
+        }
+      }
+
+      if (added.length > 0) {
+        state.manualOverrides = [...state.manualOverrides, ...added];
+        item.manualOverrideCount = state.manualOverrides.length;
+        this.recomputeItemPreview(item, batchVadConfig);
+        item.edited = true;
+        if (item.status === 'done' || item.status === 'skipped' || item.status === 'warning') {
+          item.status = 'queued';
+          item.percent = 0;
+          item.stage = `Edited (cut "${cleanPhrase}")`;
+        }
+        filesUpdated++;
+        wordsCut += added.length;
+      }
+    }
+
+    if (filesUpdated > 0) this.emit();
+    return { filesUpdated, wordsCut, snapshot: this.getSnapshot() };
+  }
+
+  /**
+   * Resolve the underlying source media path and duration for quick audio audition in the queue view.
+   */
+  async resolveAuditionSource(itemId: string): Promise<{ sourceFilePath: string; durationSec: number }> {
+    const item = this.items.find((i) => i.id === itemId);
+    if (!item) {
+      throw new Error('Queue item no longer exists.');
+    }
+    const state = this.workStates.get(itemId);
+    let sourceFilePath = state?.sourceFilePath ?? item.filePath;
+    if (item.isProject && !state) {
+      const proj = await loadProjectFile(item.filePath);
+      sourceFilePath = proj.sourceFilePath;
+    }
+    if (!fs.existsSync(sourceFilePath)) {
+      throw new Error(`Source file not found: ${sourceFilePath}`);
+    }
+    return { sourceFilePath, durationSec: state?.durationSec || item.durationSec };
   }
 
   /**
@@ -1054,19 +1314,36 @@ export class BatchRunner {
 
   async start(
     config: BatchJobConfig,
-    opts?: { rerunCompleted?: boolean }
+    opts?: { rerunCompleted?: boolean; itemIds?: string[] }
   ): Promise<BatchRunnerSnapshot> {
     if (this.running) {
       return this.getSnapshot();
     }
 
+    const targetedIds = opts?.itemIds && opts.itemIds.length > 0 ? new Set(opts.itemIds) : null;
+
     if (opts?.rerunCompleted) {
-      this.resetSelectedToQueued();
+      if (targetedIds) {
+        let count = 0;
+        for (const item of this.items) {
+          if (!targetedIds.has(item.id)) continue;
+          if (item.status === 'done' || item.status === 'skipped' || item.status === 'warning') {
+            item.status = 'queued';
+            item.error = null;
+            item.stage = item.cachedVad ? 'Queued (VAD cached)' : 'Queued';
+            item.percent = 0;
+            count++;
+          }
+        }
+        if (count > 0) this.emit();
+      } else {
+        this.resetSelectedToQueued();
+      }
     }
 
     const queue = this.items.filter(
       (i) =>
-        i.selected &&
+        (targetedIds ? targetedIds.has(i.id) : i.selected) &&
         (i.status === 'queued' || i.status === 'failed' || i.status === 'cancelled')
     );
 
@@ -1106,15 +1383,169 @@ export class BatchRunner {
   }
 
   /**
-   * Transcribe all selected queue items that do not yet have a cached transcript,
-   * caching Silero VAD and OpenRouter transcripts without exporting audio yet.
+   * Run local Silero VAD analysis only (no audio export) so cut-map previews and trimmed
+   * duration estimates populate immediately across the batch.
    */
-  async transcribeAll(config: BatchJobConfig): Promise<BatchRunnerSnapshot> {
+  async analyzeVad(
+    config: BatchJobConfig,
+    opts?: { itemIds?: string[] }
+  ): Promise<BatchRunnerSnapshot> {
     if (this.running) {
       return this.getSnapshot();
     }
 
-    const queue = this.items.filter((i) => i.selected && !i.hasTranscript);
+    const targetedIds = opts?.itemIds && opts.itemIds.length > 0 ? new Set(opts.itemIds) : null;
+    const targets = this.items.filter((i) => (targetedIds ? targetedIds.has(i.id) : true));
+    const needsVad = targets.filter((i) => !i.cachedVad);
+
+    if (needsVad.length === 0) {
+      for (const item of targets) {
+        this.recomputeItemPreview(item, config.vadConfig);
+      }
+      this.emit();
+      return this.getSnapshot();
+    }
+
+    for (const item of needsVad) {
+      item.status = 'queued';
+      item.error = null;
+      item.stage = 'Waiting for Silero VAD...';
+      item.percent = 0;
+    }
+
+    const maxWorkers = Math.max(1, Math.min(4, Math.round(config.maxWorkers || 2)));
+    return this.runWorkerPool(
+      needsVad,
+      maxWorkers,
+      (item, signal) => this.analyzeSingleItemVad(item, config, maxWorkers, signal),
+      {
+        cancelLog: 'VAD preview cancelled by user.',
+        failPrefix: 'VAD analysis failed',
+        vadCacheHint: '',
+      }
+    );
+  }
+
+  private async analyzeSingleItemVad(
+    item: BatchFileItem,
+    config: BatchJobConfig,
+    maxWorkers: number,
+    signal: AbortSignal
+  ): Promise<void> {
+    item.status = 'running';
+    item.error = null;
+    this.emit();
+
+    let state = this.workStates.get(item.id);
+    if (item.isProject && !state) {
+      item.stage = 'Loading .ttrim project...';
+      item.percent = 8;
+      this.emit();
+      const proj = await loadProjectFile(item.filePath);
+      if (!fs.existsSync(proj.sourceFilePath)) {
+        throw new Error(`Project source media not found: ${proj.sourceFilePath}`);
+      }
+      state = {
+        sourceFilePath: proj.sourceFilePath,
+        vad: proj.vadAnalysis,
+        waveform: proj.waveform,
+        transcript: proj.transcript,
+        manualOverrides: proj.manualOverrides ?? [],
+        wordEdits: extractWordEdits(proj.transcript),
+        fillerWords: proj.fillerWords ?? null,
+        transcribeOptions: proj.transcribeOptions ?? null,
+        durationSec: proj.vadAnalysis?.totalDuration ?? proj.waveform?.duration ?? item.durationSec,
+        hasCustomVad: true,
+        customVadConfig: { ...proj.vadConfig },
+        projectPath: item.filePath,
+      };
+      this.workStates.set(item.id, state);
+    }
+
+    const sourceFilePath = state?.sourceFilePath ?? item.filePath;
+    if (!fs.existsSync(sourceFilePath)) {
+      throw new Error(`Source file not found: ${sourceFilePath}`);
+    }
+
+    let durationSec = state?.durationSec || item.durationSec;
+    if (durationSec <= 0) {
+      const info = await probeMedia(sourceFilePath);
+      durationSec = info.duration;
+      item.durationSec = durationSec;
+    }
+
+    let vad = state?.vad ?? null;
+    if (!vad) {
+      item.stage = 'Decoding 16 kHz audio...';
+      item.percent = 18;
+      this.emit();
+      const pcm = await decodeToPcm16kMono(sourceFilePath, signal);
+
+      item.stage = 'Running Silero VAD v5...';
+      item.percent = 32;
+      this.emit();
+      const pool = this.getVadPool(maxWorkers);
+      vad = await pool.run(
+        pcm,
+        16000,
+        durationSec,
+        (vadPct) => {
+          item.percent = 32 + Math.round(vadPct * 0.65);
+          item.stage = `Silero VAD (${vadPct}%)...`;
+          this.emit();
+        },
+        signal
+      );
+    }
+
+    const nextState: ItemWorkState = {
+      sourceFilePath,
+      vad,
+      waveform: state?.waveform ?? null,
+      transcript: state?.transcript ?? null,
+      manualOverrides: state?.manualOverrides ?? [],
+      wordEdits: state?.wordEdits ?? {},
+      fillerWords: state?.fillerWords ?? null,
+      transcribeOptions: state?.transcribeOptions ?? null,
+      durationSec,
+      hasCustomVad: state?.hasCustomVad ?? item.hasCustomVad,
+      customVadConfig: state?.customVadConfig ?? item.customVadConfig,
+      projectPath: state?.projectPath ?? item.projectPath,
+    };
+    this.workStates.set(item.id, nextState);
+
+    item.cachedVad = true;
+    this.recomputeItemPreview(item, config.vadConfig);
+    item.status = 'queued';
+    item.percent = 0;
+    const savedPct =
+      item.trimmedDurationSec !== null && durationSec > 0
+        ? Math.round(((durationSec - item.trimmedDurationSec) / durationSec) * 100)
+        : 0;
+    item.stage = 'VAD analyzed · ready';
+    item.log =
+      item.trimmedDurationSec !== null
+        ? `Silero VAD preview ready: ${formatDurationHuman(durationSec)} → ~${formatDurationHuman(item.trimmedDurationSec)} (-${savedPct}%, ${item.keptSegmentCount ?? 0} kept speech clips).`
+        : 'Silero VAD preview ready.';
+    this.emit();
+  }
+
+  /**
+   * Transcribe all selected queue items that do not yet have a cached transcript,
+   * caching Silero VAD and OpenRouter transcripts without exporting audio yet.
+   */
+  async transcribeAll(
+    config: BatchJobConfig,
+    opts?: { itemIds?: string[] }
+  ): Promise<BatchRunnerSnapshot> {
+    if (this.running) {
+      return this.getSnapshot();
+    }
+
+    const targetedIds = opts?.itemIds && opts.itemIds.length > 0 ? new Set(opts.itemIds) : null;
+    const queue = this.items.filter(
+      (i) => (targetedIds ? targetedIds.has(i.id) : i.selected) && !i.hasTranscript
+    );
     if (queue.length === 0) {
       return this.getSnapshot();
     }

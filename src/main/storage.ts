@@ -28,6 +28,7 @@ interface PersistedSettings {
   lastModel: string;
   theme: 'dark' | 'light';
   startupBehavior: StartupBehavior;
+  autoAnalyzeVadOnAdd: boolean;
   lastBatchConfig?: Partial<BatchJobConfig>;
   lastSingleExportPrefs?: SingleExportPreferences;
 }
@@ -61,6 +62,7 @@ const DEFAULT_PERSISTED_SETTINGS: PersistedSettings = {
   lastModel: 'openai/whisper-large-v3-turbo',
   theme: 'dark',
   startupBehavior: 'restore-prompt',
+  autoAnalyzeVadOnAdd: false,
 };
 
 export function loadPersistedSettings(): PersistedSettings {
@@ -77,6 +79,7 @@ export function loadPersistedSettings(): PersistedSettings {
     lastModel: loaded.lastModel || DEFAULT_PERSISTED_SETTINGS.lastModel,
     theme: loaded.theme === 'light' ? 'light' : 'dark',
     startupBehavior: normalizeStartupBehavior(loaded.startupBehavior),
+    autoAnalyzeVadOnAdd: Boolean(loaded.autoAnalyzeVadOnAdd),
     lastBatchConfig: loaded.lastBatchConfig,
     lastSingleExportPrefs: loaded.lastSingleExportPrefs,
   };
@@ -147,6 +150,7 @@ export function getAppSettings(): AppSettings {
     lastModel: persisted.lastModel,
     theme: persisted.theme,
     startupBehavior: persisted.startupBehavior,
+    autoAnalyzeVadOnAdd: persisted.autoAnalyzeVadOnAdd,
     lastBatchConfig: persisted.lastBatchConfig,
     lastSingleExportPrefs: persisted.lastSingleExportPrefs,
   };

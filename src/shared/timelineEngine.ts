@@ -735,6 +735,19 @@ export function generateRetimedJson(
   return JSON.stringify(payload, null, 2) + '\n';
 }
 
+export function formatBatchOutputFileName(
+  baseName: string,
+  namingPattern: string,
+  extension: string
+): string {
+  const ext = extension.startsWith('.') ? extension : `.${extension}`;
+  const cleanPattern = (namingPattern || '{name}_trimmed').trim() || '{name}_trimmed';
+  const renderedBase = cleanPattern.includes('{name}')
+    ? cleanPattern.replace(/\{name\}/g, baseName)
+    : `${baseName}_${cleanPattern}`;
+  return `${renderedBase}${ext}`;
+}
+
 /**
  * Compute target output file path for a batch item, supporting `{name}` naming patterns,
  * optional subfolder preservation, and skip/overwrite/suffix collision policies.
@@ -752,10 +765,8 @@ export function resolveBatchOutputPath(params: {
   joinPath: (...parts: string[]) => string;
 }): { targetPath: string; skipped: boolean } {
   const ext = params.extension.startsWith('.') ? params.extension : `.${params.extension}`;
-  const cleanPattern = (params.namingPattern || '{name}_trimmed').trim() || '{name}_trimmed';
-  const renderedBase = cleanPattern.includes('{name}')
-    ? cleanPattern.replace(/\{name\}/g, params.baseName)
-    : `${params.baseName}_${cleanPattern}`;
+  const fileName = formatBatchOutputFileName(params.baseName, params.namingPattern, ext);
+  const renderedBase = fileName.slice(0, fileName.length - ext.length);
 
   const root = params.outputRootDir.trim() || params.sourceDir;
   const targetDir =
@@ -763,7 +774,7 @@ export function resolveBatchOutputPath(params: {
       ? params.joinPath(root, params.relativeDir)
       : root;
 
-  const initialPath = params.joinPath(targetDir, `${renderedBase}${ext}`);
+  const initialPath = params.joinPath(targetDir, fileName);
 
   if (!params.existsSync(initialPath) || params.collisionPolicy === 'overwrite') {
     return { targetPath: initialPath, skipped: false };

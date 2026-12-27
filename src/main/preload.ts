@@ -28,22 +28,54 @@ export interface BatchElectronApi {
   pickFolders: () => Promise<string[]>;
   pickOutputDir: (defaultPath?: string) => Promise<string | null>;
   getBatchSnapshot: () => Promise<BatchRunnerSnapshot>;
-  addPaths: (paths: string[]) => Promise<{ addedCount: number; snapshot: BatchRunnerSnapshot }>;
+  addPaths: (
+    paths: string[]
+  ) => Promise<{ addedCount: number; addedIds: string[]; snapshot: BatchRunnerSnapshot }>;
   removeItem: (id: string) => Promise<BatchRunnerSnapshot>;
   setItemSelected: (id: string, selected: boolean) => Promise<BatchRunnerSnapshot>;
   setAllSelected: (selected: boolean) => Promise<BatchRunnerSnapshot>;
   clearCompleted: () => Promise<BatchRunnerSnapshot>;
   clearAll: () => Promise<BatchRunnerSnapshot>;
   removeSelected: () => Promise<BatchRunnerSnapshot>;
+  removeItems: (itemIds: string[]) => Promise<BatchRunnerSnapshot>;
   resetFailed: () => Promise<{ count: number; snapshot: BatchRunnerSnapshot }>;
   resetAll: () => Promise<BatchRunnerSnapshot>;
+  resetItems: (itemIds: string[]) => Promise<{ count: number; snapshot: BatchRunnerSnapshot }>;
   resetItemVad: (itemId: string, batchVadConfig: VadConfig) => Promise<BatchRunnerSnapshot>;
+  resetItemsVad: (itemIds: string[], batchVadConfig: VadConfig) => Promise<BatchRunnerSnapshot>;
+  applyCustomVad: (
+    itemIds: string[],
+    vadConfig: VadConfig,
+    presetName?: string
+  ) => Promise<BatchRunnerSnapshot>;
+  applyFillerCuts: (
+    itemIds: string[],
+    fillerWords: string[],
+    batchVadConfig: VadConfig
+  ) => Promise<{ filesUpdated: number; wordsCut: number; snapshot: BatchRunnerSnapshot }>;
+  countPhraseMatches: (
+    itemIds: string[],
+    phrase: string
+  ) => Promise<{ matchedFiles: number; matchedWords: number }>;
+  cutPhrase: (
+    itemIds: string[],
+    phrase: string,
+    batchVadConfig: VadConfig
+  ) => Promise<{ filesUpdated: number; wordsCut: number; snapshot: BatchRunnerSnapshot }>;
+  analyzeVad: (
+    config: BatchJobConfig,
+    opts?: { itemIds?: string[] }
+  ) => Promise<BatchRunnerSnapshot>;
+  getAuditionUrl: (itemId: string) => Promise<{ url: string; durationSec: number }>;
   recomputeInherited: (batchVadConfig: VadConfig) => Promise<BatchRunnerSnapshot>;
   startBatch: (
     config: BatchJobConfig,
-    opts?: { rerunCompleted?: boolean }
+    opts?: { rerunCompleted?: boolean; itemIds?: string[] }
   ) => Promise<BatchRunnerSnapshot>;
-  transcribeAll: (config: BatchJobConfig) => Promise<BatchRunnerSnapshot>;
+  transcribeAll: (
+    config: BatchJobConfig,
+    opts?: { itemIds?: string[] }
+  ) => Promise<BatchRunnerSnapshot>;
   pauseBatch: () => Promise<BatchRunnerSnapshot>;
   resumeBatch: () => Promise<BatchRunnerSnapshot>;
   cancelBatch: () => Promise<BatchRunnerSnapshot>;
@@ -114,6 +146,7 @@ export interface BatchElectronApi {
     lastModel?: string;
     theme?: 'dark' | 'light';
     startupBehavior?: StartupBehavior;
+    autoAnalyzeVadOnAdd?: boolean;
     lastBatchConfig?: Partial<BatchJobConfig>;
     lastSingleExportPrefs?: SingleExportPreferences;
   }) => Promise<AppSettings>;
@@ -140,14 +173,28 @@ const api: BatchElectronApi = {
   clearCompleted: () => ipcRenderer.invoke('batch:clearCompleted'),
   clearAll: () => ipcRenderer.invoke('batch:clearAll'),
   removeSelected: () => ipcRenderer.invoke('batch:removeSelected'),
+  removeItems: (itemIds) => ipcRenderer.invoke('batch:removeItems', itemIds),
   resetFailed: () => ipcRenderer.invoke('batch:resetFailed'),
   resetAll: () => ipcRenderer.invoke('batch:resetAll'),
+  resetItems: (itemIds) => ipcRenderer.invoke('batch:resetItems', itemIds),
   resetItemVad: (itemId, batchVadConfig) =>
     ipcRenderer.invoke('batch:resetItemVad', { itemId, batchVadConfig }),
+  resetItemsVad: (itemIds, batchVadConfig) =>
+    ipcRenderer.invoke('batch:resetItemsVad', { itemIds, batchVadConfig }),
+  applyCustomVad: (itemIds, vadConfig, presetName) =>
+    ipcRenderer.invoke('batch:applyCustomVad', { itemIds, vadConfig, presetName }),
+  applyFillerCuts: (itemIds, fillerWords, batchVadConfig) =>
+    ipcRenderer.invoke('batch:applyFillerCuts', { itemIds, fillerWords, batchVadConfig }),
+  countPhraseMatches: (itemIds, phrase) =>
+    ipcRenderer.invoke('batch:countPhraseMatches', { itemIds, phrase }),
+  cutPhrase: (itemIds, phrase, batchVadConfig) =>
+    ipcRenderer.invoke('batch:cutPhrase', { itemIds, phrase, batchVadConfig }),
+  analyzeVad: (config, opts) => ipcRenderer.invoke('batch:analyzeVad', config, opts),
+  getAuditionUrl: (itemId) => ipcRenderer.invoke('queue:getAuditionUrl', itemId),
   recomputeInherited: (batchVadConfig) =>
     ipcRenderer.invoke('batch:recomputeInherited', batchVadConfig),
   startBatch: (config, opts) => ipcRenderer.invoke('batch:start', config, opts),
-  transcribeAll: (config) => ipcRenderer.invoke('batch:transcribeAll', config),
+  transcribeAll: (config, opts) => ipcRenderer.invoke('batch:transcribeAll', config, opts),
   pauseBatch: () => ipcRenderer.invoke('batch:pause'),
   resumeBatch: () => ipcRenderer.invoke('batch:resume'),
   cancelBatch: () => ipcRenderer.invoke('batch:cancel'),

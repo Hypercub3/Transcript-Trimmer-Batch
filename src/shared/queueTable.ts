@@ -18,25 +18,21 @@ export interface QueueSortState {
   direction: SortDirection;
 }
 
-export type ResizableColumnId = 'source' | 'duration' | 'progress' | 'status' | 'actions';
+export type ResizableColumnId = 'source' | 'duration' | 'progress' | 'status';
 export type QueueColumnWidths = Record<ResizableColumnId, number>;
 
-export const SELECT_COLUMN_WIDTH = 36;
-
 export const DEFAULT_QUEUE_COLUMN_WIDTHS: QueueColumnWidths = {
-  source: 380,
-  duration: 135,
-  progress: 260,
-  status: 110,
-  actions: 136,
+  source: 440,
+  duration: 140,
+  progress: 280,
+  status: 115,
 };
 
 export const MIN_QUEUE_COLUMN_WIDTHS: QueueColumnWidths = {
-  source: 160,
+  source: 180,
   duration: 85,
   progress: 130,
   status: 80,
-  actions: 105,
 };
 
 export const MAX_QUEUE_COLUMN_WIDTHS: QueueColumnWidths = {
@@ -44,7 +40,6 @@ export const MAX_QUEUE_COLUMN_WIDTHS: QueueColumnWidths = {
   duration: 380,
   progress: 700,
   status: 280,
-  actions: 320,
 };
 
 export const RESIZABLE_COLUMN_IDS: readonly ResizableColumnId[] = [
@@ -52,7 +47,6 @@ export const RESIZABLE_COLUMN_IDS: readonly ResizableColumnId[] = [
   'duration',
   'progress',
   'status',
-  'actions',
 ];
 
 const SORT_FIELDS = new Set<QueueSortField>(['fileName', 'duration', 'progress', 'status']);

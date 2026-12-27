@@ -9,7 +9,6 @@ import {
   ChevronUp,
   Clock,
   DollarSign,
-  FileAudio,
   FilePlus,
   FilePlus2,
   FolderOpen,
@@ -19,7 +18,6 @@ import {
   Layers,
   Moon,
   Pause,
-  Pencil,
   Play,
   RefreshCw,
   RotateCcw,
@@ -55,7 +53,12 @@ import {
   VadConfig,
   VadPreset,
 } from '@shared/types';
-import { formatClockTime, formatDurationHuman, vadConfigsEqual } from '@shared/timelineEngine';
+import {
+  formatBatchOutputFileName,
+  formatClockTime,
+  formatDurationHuman,
+  vadConfigsEqual,
+} from '@shared/timelineEngine';
 import {
   clampColumnWidth,
   DEFAULT_QUEUE_COLUMN_WIDTHS,
@@ -71,10 +74,11 @@ import {
   ResizableColumnId,
   sanitizeColumnWidths,
   sanitizeSortState,
-  SELECT_COLUMN_WIDTH,
   sortQueueItems,
 } from '@shared/queueTable';
 import { MiniTimelineCanvas } from './components/MiniTimelineCanvas';
+import { QueueContextMenu } from './components/QueueContextMenu';
+import { BatchPhraseCutModal } from './components/BatchPhraseCutModal';
 import { SettingsModal } from './components/SettingsModal';
 import { CliModal } from './components/CliModal';
 import { ShortcutsModal } from './components/ShortcutsModal';
@@ -85,6 +89,30 @@ type QueueFilter = QueueFilterTab;
 
 const QUEUE_SORT_STORAGE_KEY = 'ttrim-batch.queueSort.v1';
 const QUEUE_COL_WIDTHS_STORAGE_KEY = 'ttrim-batch.queueColWidths.v1';
+const SIDEBAR_COLLAPSED_STORAGE_KEY = 'ttrim-batch.sidebarCollapsed.v1';
+
+interface SidebarCollapsedState {
+  vad: boolean;
+  stt: boolean;
+  output: boolean;
+}
+
+function loadSidebarCollapsed(): SidebarCollapsedState {
+  try {
+    const raw = window.localStorage.getItem(SIDEBAR_COLLAPSED_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<SidebarCollapsedState>;
+      return {
+        vad: Boolean(parsed.vad),
+        stt: Boolean(parsed.stt),
+        output: Boolean(parsed.output),
+      };
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return { vad: false, stt: true, output: false };
+}
 
 function loadStoredSortState(): QueueSortState | null {
   try {
@@ -135,6 +163,7 @@ export default function App() {
     lastModel: 'openai/whisper-large-v3-turbo',
     theme: 'dark',
     startupBehavior: 'restore-prompt',
+    autoAnalyzeVadOnAdd: false,
   });
 
   // Startup previous-session restore prompt state
@@ -171,7 +200,10 @@ export default function App() {
   const [modelsLoading, setModelsLoading] = useState(false);
   const [modelsWarning, setModelsWarning] = useState<string | null>(null);
 
-  const [selectedItemId, setSelectedItemId] = useState<string | null>(null);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [selectionAnchorId, setSelectionAnchorId] = useState<string | null>(null);
+  const [activeItemId, setActiveItemId] = useState<string | null>(null);
+  const [contextMenu, setContextMenu] = useState<{ x: number; y: number } | null>(null);
   const [filter, setFilter] = useState<QueueFilter>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [sortState, setSortState] = useState<QueueSortState | null>(() => loadStoredSortState());
@@ -185,7 +217,6 @@ export default function App() {
     duration: null,
     progress: null,
     status: null,
-    actions: null,
   });
   const resizeCleanupRef = useRef<(() => void) | null>(null);
   const [showVadTune, setShowVadTune] = useState(false);
@@ -195,6 +226,18 @@ export default function App() {
   const [projectFillerInput, setProjectFillerInput] = useState('');
   const [customLangMode, setCustomLangMode] = useState(false);
   const [inspectorCollapsed, setInspectorCollapsed] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<SidebarCollapsedState>(() =>
+    loadSidebarCollapsed()
+  );
+  const [phraseCutItems, setPhraseCutItems] = useState<BatchFileItem[] | null>(null);
+  const auditionAudioRef = useRef<HTMLAudioElement | null>(null);
+  const [auditionState, setAuditionState] = useState<{
+    itemId: string;
+    playing: boolean;
+    loading: boolean;
+    currentTime: number;
+    duration: number;
+  } | null>(null);
 
   const [showSettingsModal, setShowSettingsModal] = useState(false);
   const [showCliModal, setShowCliModal] = useState(false);
@@ -250,10 +293,35 @@ export default function App() {
   }, [columnWidths]);
 
   useEffect(() => {
+    try {
+      window.localStorage.setItem(SIDEBAR_COLLAPSED_STORAGE_KEY, JSON.stringify(sidebarCollapsed));
+    } catch {
+      // ignore storage errors
+    }
+  }, [sidebarCollapsed]);
+
+  const toggleSidebarSection = useCallback((section: keyof SidebarCollapsedState) => {
+    setSidebarCollapsed((prev) => ({ ...prev, [section]: !prev[section] }));
+  }, []);
+
+  const stopAudition = useCallback(() => {
+    const audio = auditionAudioRef.current;
+    if (audio) {
+      audio.pause();
+      audio.removeAttribute('src');
+      audio.load();
+    }
+    setAuditionState(null);
+  }, []);
+
+  useEffect(() => {
     return () => {
       resizeCleanupRef.current?.();
       if (recomputeTimerRef.current) {
         window.clearTimeout(recomputeTimerRef.current);
+      }
+      if (auditionAudioRef.current) {
+        auditionAudioRef.current.pause();
       }
     };
   }, []);
@@ -336,12 +404,7 @@ export default function App() {
         const next = { ...prev };
         if (colId === 'source') {
           const wrapWidth = tableWrapRef.current?.clientWidth ?? 0;
-          const othersWidth =
-            SELECT_COLUMN_WIDTH +
-            next.duration +
-            next.progress +
-            next.status +
-            next.actions;
+          const othersWidth = next.duration + next.progress + next.status;
           next.source = clampColumnWidth(
             'source',
             Math.max(DEFAULT_QUEUE_COLUMN_WIDTHS.source, wrapWidth - othersWidth)
@@ -383,7 +446,9 @@ export default function App() {
       setSnapshot(snap);
       setPreviousSession(prevSummary);
       if (snap.items.length > 0) {
-        setSelectedItemId(snap.items[0].id);
+        setSelectedIds([snap.items[0].id]);
+        setSelectionAnchorId(snap.items[0].id);
+        setActiveItemId(snap.items[0].id);
       }
       setConfig((prev) => ({
         ...prev,
@@ -409,10 +474,17 @@ export default function App() {
 
     const offUpdate = window.batchApi.onBatchUpdate((nextSnap) => {
       setSnapshot(nextSnap);
-      setSelectedItemId((cur) => {
-        if (cur && nextSnap.items.some((i) => i.id === cur)) return cur;
+      const validIds = new Set(nextSnap.items.map((i) => i.id));
+      setSelectedIds((cur) => {
+        const kept = cur.filter((id) => validIds.has(id));
+        if (kept.length > 0) return kept;
+        return nextSnap.items[0] ? [nextSnap.items[0].id] : [];
+      });
+      setActiveItemId((cur) => {
+        if (cur && validIds.has(cur)) return cur;
         return nextSnap.items[0]?.id ?? null;
       });
+      setSelectionAnchorId((cur) => (cur && validIds.has(cur) ? cur : nextSnap.items[0]?.id ?? null));
     });
 
     const offEditorLoad = window.batchApi.onEditorLoadProgress((p) => {
@@ -455,7 +527,10 @@ export default function App() {
           : prev.fillerWords,
       }));
       if (restored.snapshot.items.length > 0) {
-        setSelectedItemId(restored.snapshot.items[0].id);
+        const firstId = restored.snapshot.items[0].id;
+        setSelectedIds([firstId]);
+        setSelectionAnchorId(firstId);
+        setActiveItemId(firstId);
       }
       setDismissedRestore(true);
       setBatchProjectPath(restored.projectPath ?? null);
@@ -490,7 +565,10 @@ export default function App() {
       setActiveEditorSession(null);
       const nextSnap = await window.batchApi.clearAll();
       setSnapshot(nextSnap);
-      setSelectedItemId(null);
+      setSelectedIds([]);
+      setSelectionAnchorId(null);
+      setActiveItemId(null);
+      setContextMenu(null);
       setBatchProjectPath(null);
       setProjectDirty(false);
       setDismissedRestore(true);
@@ -578,7 +656,10 @@ export default function App() {
         setProjectDirty(false);
         setDismissedRestore(true);
         if (loaded.snapshot.items.length > 0) {
-          setSelectedItemId(loaded.snapshot.items[0].id);
+          const firstId = loaded.snapshot.items[0].id;
+          setSelectedIds([firstId]);
+          setSelectionAnchorId(firstId);
+          setActiveItemId(firstId);
         }
         const count = loaded.snapshot.items.length;
         showToast(
@@ -718,7 +799,9 @@ export default function App() {
 
       try {
         const session = await window.batchApi.openItemInEditor(itemId);
-        setSelectedItemId(itemId);
+        setSelectedIds([itemId]);
+        setSelectionAnchorId(itemId);
+        setActiveItemId(itemId);
         setActiveEditorSession(session);
       } catch (err) {
         showToast(err instanceof Error ? err.message : String(err), true);
@@ -756,13 +839,29 @@ export default function App() {
       try {
         const res = await window.batchApi.addPaths(paths);
         setSnapshot(res.snapshot);
-        if (res.snapshot.items.length > 0 && !selectedItemId) {
-          setSelectedItemId(res.snapshot.items[0].id);
+        if (res.snapshot.items.length > 0 && selectedIds.length === 0) {
+          const firstId = res.snapshot.items[0].id;
+          setSelectedIds([firstId]);
+          setSelectionAnchorId(firstId);
+          setActiveItemId(firstId);
         }
         if (res.addedCount === 0) {
           showToast('No new supported audio, video, or .ttrim files found.');
         } else {
-          showToast(`Added ${res.addedCount} file${res.addedCount === 1 ? '' : 's'} to queue.`);
+          const addedUnanalyzedIds = res.addedIds.filter((id) => {
+            const item = res.snapshot.items.find((i) => i.id === id);
+            return Boolean(item && !item.cachedVad);
+          });
+          if (settings.autoAnalyzeVadOnAdd && !snapshot.running && addedUnanalyzedIds.length > 0) {
+            showToast(
+              `Added ${res.addedCount} file${res.addedCount === 1 ? '' : 's'} — running Silero VAD preview...`
+            );
+            void window.batchApi
+              .analyzeVad(config, { itemIds: addedUnanalyzedIds })
+              .catch((err) => showToast(err instanceof Error ? err.message : String(err), true));
+          } else {
+            showToast(`Added ${res.addedCount} file${res.addedCount === 1 ? '' : 's'} to queue.`);
+          }
         }
       } catch (err) {
         showToast(err instanceof Error ? err.message : String(err), true);
@@ -770,11 +869,11 @@ export default function App() {
         setScanning(false);
       }
     },
-    [selectedItemId, showToast]
+    [config, selectedIds.length, settings.autoAnalyzeVadOnAdd, showToast, snapshot.running]
   );
 
   const handlePickFiles = useCallback(
-    async (kind: 'media' | 'projects') => {
+    async (kind: 'media' | 'projects' | 'all') => {
       const picked = await window.batchApi.pickFiles(kind);
       await handleAddPaths(picked);
     },
@@ -793,68 +892,284 @@ export default function App() {
     }
   }, [config.outputDir]);
 
-  const handleRunBatch = useCallback(async () => {
-    if (snapshot.running && snapshot.paused) {
-      await window.batchApi.resumeBatch();
-      return;
-    }
-    if (snapshot.running) return;
+  const selectedIdSet = useMemo(() => new Set(selectedIds), [selectedIds]);
+  const selectedItems = useMemo(
+    () => snapshot.items.filter((i) => selectedIdSet.has(i.id)),
+    [snapshot.items, selectedIdSet]
+  );
+  const isMultiSelect = selectedItems.length > 1;
+  const actionTargetItems = isMultiSelect ? selectedItems : snapshot.items;
 
-    const selectedItems = snapshot.items.filter((i) => i.selected);
-    if (selectedItems.length === 0) {
-      showToast('Add and select at least one file to process.', true);
-      return;
-    }
+  const handleRunBatch = useCallback(
+    async (explicitItems?: BatchFileItem[]) => {
+      if (snapshot.running && snapshot.paused) {
+        await window.batchApi.resumeBatch();
+        return;
+      }
+      if (snapshot.running) return;
 
-    const pendingSelected = selectedItems.filter(
-      (i) => i.status === 'queued' || i.status === 'failed' || i.status === 'cancelled'
-    );
-    const shouldRerunCompleted = pendingSelected.length === 0;
+      const targets = explicitItems ?? actionTargetItems;
+      if (targets.length === 0) {
+        showToast('Add at least one file to process.', true);
+        return;
+      }
 
-    if (
-      config.transcribeEnabled &&
-      !settings.hasApiKey &&
-      selectedItems.some((i) => !i.isProject && !i.hasTranscript)
-    ) {
-      showToast('OpenRouter API key required when transcription is enabled. Opening Settings...', true);
-      setShowSettingsModal(true);
-      return;
-    }
-
-    if (shouldRerunCompleted) {
-      showToast(
-        `Re-running ${selectedItems.length} selected file${selectedItems.length === 1 ? '' : 's'} with current settings...`
+      const pendingTargets = targets.filter(
+        (i) => i.status === 'queued' || i.status === 'failed' || i.status === 'cancelled'
       );
-    }
+      const shouldRerunCompleted = pendingTargets.length === 0;
 
-    try {
-      await window.batchApi.startBatch(config, { rerunCompleted: shouldRerunCompleted });
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : String(err), true);
-    }
-  }, [config, settings.hasApiKey, showToast, snapshot.items, snapshot.paused, snapshot.running]);
+      if (
+        config.transcribeEnabled &&
+        !settings.hasApiKey &&
+        targets.some((i) => !i.isProject && !i.hasTranscript)
+      ) {
+        showToast(
+          'OpenRouter API key required when transcription is enabled. Opening Settings...',
+          true
+        );
+        setShowSettingsModal(true);
+        return;
+      }
 
-  const handleTranscribeAll = useCallback(async () => {
-    if (snapshot.running) return;
-    const pending = snapshot.items.filter((i) => i.selected && !i.hasTranscript);
-    if (pending.length === 0) {
-      showToast('All selected files already have transcripts cached.');
-      return;
-    }
-    if (!settings.hasApiKey) {
-      showToast('Add your OpenRouter API key in Settings to transcribe.', true);
-      setShowSettingsModal(true);
-      return;
-    }
-    try {
-      await window.batchApi.transcribeAll({
-        ...config,
-        transcribeEnabled: true,
+      if (shouldRerunCompleted) {
+        showToast(
+          `Re-running ${targets.length} file${targets.length === 1 ? '' : 's'} with current settings...`
+        );
+      }
+
+      try {
+        await window.batchApi.startBatch(config, {
+          rerunCompleted: shouldRerunCompleted,
+          itemIds: targets.map((i) => i.id),
+        });
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), true);
+      }
+    },
+    [actionTargetItems, config, settings.hasApiKey, showToast, snapshot.paused, snapshot.running]
+  );
+
+  const handleTranscribeAll = useCallback(
+    async (explicitItems?: BatchFileItem[]) => {
+      if (snapshot.running) return;
+      const targets = explicitItems ?? actionTargetItems;
+      const pending = targets.filter((i) => !i.hasTranscript);
+      if (pending.length === 0) {
+        showToast(
+          targets.length === snapshot.items.length
+            ? 'All queued files already have transcripts cached.'
+            : 'All selected files already have transcripts cached.'
+        );
+        return;
+      }
+      if (!settings.hasApiKey) {
+        showToast('Add your OpenRouter API key in Settings to transcribe.', true);
+        setShowSettingsModal(true);
+        return;
+      }
+      try {
+        await window.batchApi.transcribeAll(
+          {
+            ...config,
+            transcribeEnabled: true,
+          },
+          { itemIds: pending.map((i) => i.id) }
+        );
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), true);
+      }
+    },
+    [actionTargetItems, config, settings.hasApiKey, showToast, snapshot.items.length, snapshot.running]
+  );
+
+  const handleRemoveItems = useCallback(
+    (targetItems: BatchFileItem[]) => {
+      if (snapshot.running) return;
+      const removable = targetItems.filter((i) => i.status !== 'running');
+      if (removable.length === 0) return;
+
+      const needsConfirm =
+        removable.length > 1 ||
+        removable.some(
+          (i) => i.edited || i.hasCustomVad || i.hasTranscript || i.manualOverrideCount > 0
+        );
+
+      const doRemove = async () => {
+        const next = await window.batchApi.removeItems(removable.map((i) => i.id));
+        setSnapshot(next);
+        if (next.items.length === 0) {
+          setBatchProjectPath(null);
+          setProjectDirty(false);
+        }
+      };
+
+      if (!needsConfirm) {
+        void doRemove();
+        return;
+      }
+
+      setConfirmDialog({
+        title: `Remove ${removable.length} File${removable.length === 1 ? '' : 's'} from Queue?`,
+        message: `Remove ${removable.length} selected item${removable.length === 1 ? '' : 's'} from the queue (source files on disk are not deleted, but cached transcripts and unsaved edits for removed items will be discarded).`,
+        confirmLabel: `Remove ${removable.length} File${removable.length === 1 ? '' : 's'}`,
+        danger: true,
+        onConfirm: doRemove,
       });
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : String(err), true);
-    }
-  }, [config, settings.hasApiKey, showToast, snapshot.items, snapshot.running]);
+    },
+    [snapshot.running]
+  );
+
+  const handleApplyVadPresetToItems = useCallback(
+    async (targetItems: BatchFileItem[], preset: VadPreset) => {
+      if (snapshot.running || targetItems.length === 0) return;
+      const next = await window.batchApi.applyCustomVad(
+        targetItems.map((i) => i.id),
+        preset.config,
+        preset.name
+      );
+      setSnapshot(next);
+      showToast(
+        `Applied "${preset.name}" Custom VAD to ${targetItems.length} file${targetItems.length === 1 ? '' : 's'}.`
+      );
+    },
+    [showToast, snapshot.running]
+  );
+
+  const handleResetVadToBatchItems = useCallback(
+    async (targetItems: BatchFileItem[]) => {
+      if (snapshot.running) return;
+      const withCustom = targetItems.filter((i) => i.hasCustomVad);
+      if (withCustom.length === 0) return;
+      const next = await window.batchApi.resetItemsVad(
+        withCustom.map((i) => i.id),
+        config.vadConfig
+      );
+      setSnapshot(next);
+      showToast(
+        `Reset ${withCustom.length} file${withCustom.length === 1 ? '' : 's'} to inherit Batch VAD.`
+      );
+    },
+    [config.vadConfig, showToast, snapshot.running]
+  );
+
+  const handleAnalyzeVad = useCallback(
+    async (explicitItems: BatchFileItem[]) => {
+      if (snapshot.running || explicitItems.length === 0) return;
+      try {
+        await window.batchApi.analyzeVad(config, {
+          itemIds: explicitItems.map((i) => i.id),
+        });
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), true);
+      }
+    },
+    [config, showToast, snapshot.running]
+  );
+
+  const handleApplyFillerCuts = useCallback(
+    async (targetItems: BatchFileItem[]) => {
+      if (snapshot.running || targetItems.length === 0) return;
+      const res = await window.batchApi.applyFillerCuts(
+        targetItems.map((i) => i.id),
+        config.fillerWords,
+        config.vadConfig
+      );
+      setSnapshot(res.snapshot);
+      if (res.filesUpdated === 0) {
+        showToast('No matching filler words found in the selected transcripts.');
+      } else {
+        showToast(
+          `Cut ${res.wordsCut} filler word${res.wordsCut === 1 ? '' : 's'} across ${res.filesUpdated} file${res.filesUpdated === 1 ? '' : 's'}.`
+        );
+      }
+    },
+    [config.fillerWords, config.vadConfig, showToast, snapshot.running]
+  );
+
+  const handleCutPhraseInItems = useCallback(
+    async (targetItems: BatchFileItem[], phrase: string) => {
+      if (snapshot.running || targetItems.length === 0) return;
+      const res = await window.batchApi.cutPhrase(
+        targetItems.map((i) => i.id),
+        phrase,
+        config.vadConfig
+      );
+      setSnapshot(res.snapshot);
+      if (res.filesUpdated === 0) {
+        showToast(`No uncut occurrences of "${phrase}" found.`);
+      } else {
+        showToast(
+          `Cut ${res.wordsCut} occurrence${res.wordsCut === 1 ? '' : 's'} of "${phrase}" across ${res.filesUpdated} file${res.filesUpdated === 1 ? '' : 's'}.`
+        );
+      }
+    },
+    [config.vadConfig, showToast, snapshot.running]
+  );
+
+  const handleToggleAudition = useCallback(
+    async (item: BatchFileItem) => {
+      const audio = auditionAudioRef.current;
+      if (!audio) return;
+
+      if (auditionState && auditionState.itemId === item.id) {
+        if (auditionState.loading) return;
+        if (auditionState.playing) {
+          audio.pause();
+          setAuditionState((prev) => (prev ? { ...prev, playing: false } : null));
+        } else {
+          try {
+            await audio.play();
+            setAuditionState((prev) => (prev ? { ...prev, playing: true } : null));
+          } catch (err) {
+            showToast(err instanceof Error ? err.message : 'Unable to play audio.', true);
+          }
+        }
+        return;
+      }
+
+      audio.pause();
+      setAuditionState({
+        itemId: item.id,
+        playing: false,
+        loading: true,
+        currentTime: 0,
+        duration: item.durationSec,
+      });
+
+      try {
+        const res = await window.batchApi.getAuditionUrl(item.id);
+        audio.src = res.url;
+        audio.currentTime = 0;
+        await audio.play();
+        setAuditionState({
+          itemId: item.id,
+          playing: true,
+          loading: false,
+          currentTime: 0,
+          duration: res.durationSec || item.durationSec,
+        });
+      } catch (err) {
+        setAuditionState(null);
+        showToast(err instanceof Error ? err.message : 'Unable to preview audio.', true);
+      }
+    },
+    [auditionState, showToast]
+  );
+
+  const handleResetStatusItems = useCallback(
+    async (targetItems: BatchFileItem[]) => {
+      if (snapshot.running || targetItems.length === 0) return;
+      const res = await window.batchApi.resetItems(targetItems.map((i) => i.id));
+      setSnapshot(res.snapshot);
+      if (res.count > 0) {
+        showToast(
+          `Reset ${res.count} file${res.count === 1 ? '' : 's'} back to Queued.`
+        );
+      }
+    },
+    [showToast, snapshot.running]
+  );
 
   const handleRetryFailed = useCallback(async () => {
     const res = await window.batchApi.resetFailed();
@@ -875,7 +1190,7 @@ export default function App() {
           handleNewBatchProject();
           break;
         case 'add-files':
-          if (!activeEditorSession) handlePickFiles('media');
+          if (!activeEditorSession) handlePickFiles('all');
           break;
         case 'add-folder':
           if (!activeEditorSession) handlePickFolders();
@@ -966,8 +1281,8 @@ export default function App() {
   // Derived metrics & preflight estimates
   const stats = useMemo(() => {
     const items = snapshot.items;
-    const selected = items.filter((i) => i.selected);
-    const totalDur = selected.reduce((acc, i) => acc + i.durationSec, 0);
+    const targets = actionTargetItems;
+    const totalDur = targets.reduce((acc, i) => acc + i.durationSec, 0);
     const done = items.filter((i) => i.status === 'done');
     const skipped = items.filter((i) => i.status === 'skipped');
     const warnings = items.filter((i) => i.status === 'warning');
@@ -979,14 +1294,14 @@ export default function App() {
     const savedPct = origDone > 0 ? Math.round((savedSec / origDone) * 100) : 0;
 
     const avgPct =
-      selected.length > 0
-        ? Math.round(selected.reduce((acc, i) => acc + i.percent, 0) / selected.length)
+      items.length > 0
+        ? Math.round(items.reduce((acc, i) => acc + i.percent, 0) / items.length)
         : 0;
 
     const selectedModel = models.find((m) => m.id === config.transcribeOptions.model);
     const ratePerMin = selectedModel?.pricingPerMinuteUsd ?? null;
-    const untranscribedSelected = selected.filter((i) => !i.isProject && !i.hasTranscript);
-    const billableSec = untranscribedSelected.reduce((acc, i) => acc + i.durationSec, 0);
+    const untranscribedTargets = targets.filter((i) => !i.isProject && !i.hasTranscript);
+    const billableSec = untranscribedTargets.reduce((acc, i) => acc + i.durationSec, 0);
     const transcribeAllEstCost =
       ratePerMin !== null && billableSec > 0 ? (billableSec / 60) * ratePerMin : null;
     const estCost =
@@ -994,17 +1309,38 @@ export default function App() {
         ? (billableSec / 60) * ratePerMin
         : null;
 
-    const untranscribedSelectedCount = selected.filter((i) => !i.hasTranscript).length;
-    const pendingSelectedCount = selected.filter(
+    const untranscribedTargetCount = targets.filter((i) => !i.hasTranscript).length;
+    const pendingTargetCount = targets.filter(
       (i) => i.status === 'queued' || i.status === 'failed' || i.status === 'cancelled'
     ).length;
-    const completedSelectedCount = selected.length - pendingSelectedCount;
+    const completedTargetCount = targets.length - pendingTargetCount;
+
+    // Selection-specific summary (used for multi-selection inspector & context menu cost)
+    const selTotalDur = selectedItems.reduce((acc, i) => acc + i.durationSec, 0);
+    const selPreviewed = selectedItems.filter((i) => i.trimmedDurationSec !== null);
+    const selOrigPreviewed = selPreviewed.reduce((acc, i) => acc + i.durationSec, 0);
+    const selTrimmedPreviewed = selPreviewed.reduce(
+      (acc, i) => acc + (i.trimmedDurationSec ?? i.durationSec),
+      0
+    );
+    const selSavedSec = Math.max(0, selOrigPreviewed - selTrimmedPreviewed);
+    const selSavedPct =
+      selOrigPreviewed > 0 ? Math.round((selSavedSec / selOrigPreviewed) * 100) : 0;
+    const selTranscribedCount = selectedItems.filter((i) => i.hasTranscript).length;
+    const selCustomVadCount = selectedItems.filter((i) => i.hasCustomVad).length;
+    const selEditedCount = selectedItems.filter((i) => i.edited).length;
+    const selDoneCount = selectedItems.filter((i) => i.status === 'done').length;
+    const selBillableSec = selectedItems
+      .filter((i) => !i.isProject && !i.hasTranscript)
+      .reduce((acc, i) => acc + i.durationSec, 0);
+    const selTranscribeEstCost =
+      ratePerMin !== null && selBillableSec > 0 ? (selBillableSec / 60) * ratePerMin : null;
 
     return {
-      selectedCount: selected.length,
-      pendingSelectedCount,
-      completedSelectedCount,
-      untranscribedSelectedCount,
+      targetCount: targets.length,
+      pendingTargetCount,
+      completedTargetCount,
+      untranscribedTargetCount,
       transcribeAllEstCost,
       totalDur,
       doneCount: done.length,
@@ -1016,37 +1352,70 @@ export default function App() {
       avgPct,
       estCost,
       selectedModel,
+      selectionSummary: {
+        count: selectedItems.length,
+        totalDur: selTotalDur,
+        previewedCount: selPreviewed.length,
+        trimmedPreviewed: selTrimmedPreviewed,
+        savedSec: selSavedSec,
+        savedPct: selSavedPct,
+        transcribedCount: selTranscribedCount,
+        customVadCount: selCustomVadCount,
+        editedCount: selEditedCount,
+        doneCount: selDoneCount,
+        transcribeEstCost: selTranscribeEstCost,
+      },
     };
-  }, [snapshot.items, models, config.transcribeEnabled, config.transcribeOptions.model]);
+  }, [
+    actionTargetItems,
+    selectedItems,
+    snapshot.items,
+    models,
+    config.transcribeEnabled,
+    config.transcribeOptions.model,
+  ]);
 
   const filteredItems = useMemo(
     () => filterQueueItems(sortedItems, filter, searchQuery),
     [sortedItems, filter, searchQuery]
   );
 
+  const filterCounts = useMemo(() => {
+    let active = 0;
+    let done = 0;
+    let issues = 0;
+    for (const item of snapshot.items) {
+      if (item.status === 'running' || item.status === 'queued') active++;
+      else if (item.status === 'done' || item.status === 'skipped') done++;
+      else if (item.status === 'warning' || item.status === 'failed' || item.status === 'cancelled') {
+        issues++;
+      }
+    }
+    return {
+      all: snapshot.items.length,
+      active,
+      done,
+      issues,
+    };
+  }, [snapshot.items]);
+
   const defaultMinTableWidth =
-    SELECT_COLUMN_WIDTH +
     MIN_QUEUE_COLUMN_WIDTHS.source +
     DEFAULT_QUEUE_COLUMN_WIDTHS.duration +
     DEFAULT_QUEUE_COLUMN_WIDTHS.progress +
-    DEFAULT_QUEUE_COLUMN_WIDTHS.status +
-    DEFAULT_QUEUE_COLUMN_WIDTHS.actions;
+    DEFAULT_QUEUE_COLUMN_WIDTHS.status;
 
   const customMinTableWidth =
-    SELECT_COLUMN_WIDTH +
     MIN_QUEUE_COLUMN_WIDTHS.source +
     MIN_QUEUE_COLUMN_WIDTHS.duration +
     MIN_QUEUE_COLUMN_WIDTHS.progress +
-    MIN_QUEUE_COLUMN_WIDTHS.status +
-    MIN_QUEUE_COLUMN_WIDTHS.actions;
+    MIN_QUEUE_COLUMN_WIDTHS.status;
 
   const totalCustomTableWidth = columnWidths
-    ? SELECT_COLUMN_WIDTH +
-      columnWidths.source +
+    ? columnWidths.source +
       columnWidths.duration +
       columnWidths.progress +
-      columnWidths.status +
-      columnWidths.actions
+      columnWidths.status
     : null;
 
   const getAriaSort = (field: QueueSortField): 'ascending' | 'descending' | 'none' => {
@@ -1073,14 +1442,88 @@ export default function App() {
 
   const inspectedItem: BatchFileItem | null = useMemo(() => {
     if (snapshot.items.length === 0) return null;
-    return snapshot.items.find((i) => i.id === selectedItemId) ?? snapshot.items[0];
-  }, [snapshot.items, selectedItemId]);
+    if (selectedItems.length === 1) return selectedItems[0];
+    if (activeItemId) {
+      const found = snapshot.items.find((i) => i.id === activeItemId);
+      if (found) return found;
+    }
+    return snapshot.items[0];
+  }, [snapshot.items, selectedItems, activeItemId]);
 
-  // Queue-view keyboard navigation (Arrows, Enter, Space, and '?' shortcuts modal)
+  // Stop quick audition if switching away from the auditioned item, entering the editor, or starting a batch
+  useEffect(() => {
+    if (!auditionState) return;
+    if (
+      activeEditorSession ||
+      snapshot.running ||
+      isMultiSelect ||
+      !inspectedItem ||
+      inspectedItem.id !== auditionState.itemId
+    ) {
+      stopAudition();
+    }
+  }, [activeEditorSession, auditionState, inspectedItem, isMultiSelect, snapshot.running, stopAudition]);
+
+  const handleRowClick = useCallback(
+    (itemId: string, e: React.MouseEvent) => {
+      setContextMenu(null);
+      if (e.shiftKey) {
+        const anchor = selectionAnchorId ?? activeItemId ?? itemId;
+        const startIdx = filteredItems.findIndex((i) => i.id === anchor);
+        const endIdx = filteredItems.findIndex((i) => i.id === itemId);
+        if (startIdx !== -1 && endIdx !== -1) {
+          const [lo, hi] = startIdx <= endIdx ? [startIdx, endIdx] : [endIdx, startIdx];
+          const rangeIds = filteredItems.slice(lo, hi + 1).map((i) => i.id);
+          setSelectedIds(rangeIds);
+          setActiveItemId(itemId);
+          return;
+        }
+      }
+
+      if (e.ctrlKey || e.metaKey) {
+        setSelectedIds((prev) => {
+          const exists = prev.includes(itemId);
+          return exists ? prev.filter((id) => id !== itemId) : [...prev, itemId];
+        });
+        setSelectionAnchorId(itemId);
+        setActiveItemId(itemId);
+        return;
+      }
+
+      setSelectedIds([itemId]);
+      setSelectionAnchorId(itemId);
+      setActiveItemId(itemId);
+    },
+    [activeItemId, filteredItems, selectionAnchorId]
+  );
+
+  const handleRowContextMenu = useCallback(
+    (itemId: string, e: React.MouseEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (!selectedIdSet.has(itemId)) {
+        setSelectedIds([itemId]);
+        setSelectionAnchorId(itemId);
+        setActiveItemId(itemId);
+      }
+      setContextMenu({ x: e.clientX, y: e.clientY });
+    },
+    [selectedIdSet]
+  );
+
+  // Queue-view keyboard navigation (Arrows, Shift+Arrows, Ctrl+A, Space audition, Enter, Delete, Esc, '?')
   useEffect(() => {
     if (activeEditorSession) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (showSettingsModal || showCliModal || showShortcutsModal || confirmDialog) return;
+      if (
+        showSettingsModal ||
+        showCliModal ||
+        showShortcutsModal ||
+        confirmDialog ||
+        phraseCutItems
+      ) {
+        return;
+      }
       const target = e.target as HTMLElement | null;
       if (
         target &&
@@ -1092,6 +1535,18 @@ export default function App() {
         return;
       }
 
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === 'a') {
+        if (filteredItems.length > 0) {
+          e.preventDefault();
+          const allIds = filteredItems.map((i) => i.id);
+          setSelectedIds(allIds);
+          setSelectionAnchorId(allIds[0]);
+          setActiveItemId(allIds[allIds.length - 1]);
+          setContextMenu(null);
+        }
+        return;
+      }
+
       if (e.ctrlKey || e.metaKey || e.altKey) return;
 
       if (e.key === '?') {
@@ -1100,20 +1555,46 @@ export default function App() {
         return;
       }
 
+      if (e.key === 'Escape') {
+        if (contextMenu) {
+          e.preventDefault();
+          setContextMenu(null);
+          return;
+        }
+        if (selectedIds.length > 1 && activeItemId) {
+          e.preventDefault();
+          setSelectedIds([activeItemId]);
+          setSelectionAnchorId(activeItemId);
+        }
+        return;
+      }
+
       if (filteredItems.length === 0) return;
 
       if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
         e.preventDefault();
-        const curIdx = inspectedItem
-          ? filteredItems.findIndex((i) => i.id === inspectedItem.id)
-          : -1;
+        const focusId = activeItemId ?? inspectedItem?.id ?? null;
+        const curIdx = focusId ? filteredItems.findIndex((i) => i.id === focusId) : -1;
         const nextIdx =
           e.key === 'ArrowDown'
             ? Math.min(filteredItems.length - 1, curIdx + 1)
             : Math.max(0, curIdx <= 0 ? 0 : curIdx - 1);
         const nextItem = filteredItems[nextIdx];
         if (nextItem) {
-          setSelectedItemId(nextItem.id);
+          if (e.shiftKey) {
+            const anchor = selectionAnchorId ?? focusId ?? nextItem.id;
+            const anchorIdx = filteredItems.findIndex((i) => i.id === anchor);
+            if (anchorIdx !== -1) {
+              const [lo, hi] = anchorIdx <= nextIdx ? [anchorIdx, nextIdx] : [nextIdx, anchorIdx];
+              setSelectedIds(filteredItems.slice(lo, hi + 1).map((i) => i.id));
+            } else {
+              setSelectedIds([nextItem.id]);
+            }
+          } else {
+            setSelectedIds([nextItem.id]);
+            setSelectionAnchorId(nextItem.id);
+          }
+          setActiveItemId(nextItem.id);
           const rowEl = tableWrapRef.current?.querySelector(
             `tr[data-item-id="${CSS.escape(nextItem.id)}"]`
           );
@@ -1126,7 +1607,13 @@ export default function App() {
         target && (target.tagName === 'BUTTON' || target.tagName === 'A')
       );
 
-      if (e.key === 'Enter' && !isInteractiveTarget && inspectedItem && !snapshot.running) {
+      if (
+        e.key === 'Enter' &&
+        !isInteractiveTarget &&
+        selectedItems.length <= 1 &&
+        inspectedItem &&
+        !snapshot.running
+      ) {
         e.preventDefault();
         void handleOpenInEditor(inspectedItem.id);
         return;
@@ -1135,28 +1622,54 @@ export default function App() {
       if (
         e.code === 'Space' &&
         !isInteractiveTarget &&
+        !isMultiSelect &&
         inspectedItem &&
-        inspectedItem.status !== 'running'
+        !snapshot.running
       ) {
         e.preventDefault();
-        void window.batchApi.setItemSelected(inspectedItem.id, !inspectedItem.selected);
+        void handleToggleAudition(inspectedItem);
+        return;
+      }
+
+      if (
+        (e.key === 'Delete' || e.key === 'Backspace') &&
+        !isInteractiveTarget &&
+        selectedItems.length > 0 &&
+        !snapshot.running
+      ) {
+        e.preventDefault();
+        handleRemoveItems(selectedItems);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
     activeEditorSession,
+    activeItemId,
     confirmDialog,
+    contextMenu,
     filteredItems,
     handleOpenInEditor,
+    handleRemoveItems,
+    handleToggleAudition,
     inspectedItem,
+    isMultiSelect,
+    phraseCutItems,
+    selectedIds.length,
+    selectedItems,
+    selectionAnchorId,
     showCliModal,
     showSettingsModal,
     showShortcutsModal,
     snapshot.running,
   ]);
 
-  const allSelected = snapshot.items.length > 0 && snapshot.items.every((i) => i.selected);
+  const showExpandedBanner =
+    snapshot.running ||
+    stats.doneCount > 0 ||
+    stats.skippedCount > 0 ||
+    stats.warnCount > 0 ||
+    stats.failCount > 0;
   const isLossy =
     config.audioFormat === 'mp3' || config.audioFormat === 'm4a' || config.audioFormat === 'ogg';
 
@@ -1236,6 +1749,21 @@ export default function App() {
 
   const currentPreset = allPresets.find((p) => p.id === config.vadPresetId);
   const customVadCount = snapshot.items.filter((i) => i.hasCustomVad).length;
+
+  const sampleOutputFileName = useMemo(() => {
+    const sample = inspectedItem ?? snapshot.items[0];
+    const rawName = sample?.fileName ?? 'recording.wav';
+    const baseName = rawName.replace(/\.[^.]+$/, '') || 'recording';
+    return formatBatchOutputFileName(baseName, config.namingPattern, config.audioFormat);
+  }, [inspectedItem, snapshot.items, config.namingPattern, config.audioFormat]);
+
+  const enabledTranscriptExts = useMemo(
+    () =>
+      (['txt', 'srt', 'vtt', 'json'] as const)
+        .filter((ext) => config.exportTranscripts[ext])
+        .map((ext) => ext.toUpperCase()),
+    [config.exportTranscripts]
+  );
 
   const handleSaveSingleExportPrefs = useCallback((prefs: SingleExportPreferences) => {
     setSettings((prev) => ({ ...prev, lastSingleExportPrefs: prefs }));
@@ -1438,8 +1966,12 @@ export default function App() {
         <div className="topbar-center">
           <div className="telemetry-pill">
             <Clock size={13} style={{ color: 'var(--text-muted)' }} />
-            <strong>{stats.selectedCount}</strong>
-            <span>file{stats.selectedCount === 1 ? '' : 's'}</span>
+            <strong>{stats.targetCount}</strong>
+            <span>
+              {isMultiSelect
+                ? `of ${snapshot.items.length} selected`
+                : `file${stats.targetCount === 1 ? '' : 's'}`}
+            </span>
             <span className="sep">·</span>
             <span>{formatDurationHuman(stats.totalDur)} audio</span>
           </div>
@@ -1498,9 +2030,26 @@ export default function App() {
           {/* Silero VAD Configuration */}
           <section className="panel-card">
             <div className="card-heading">
-              <span>Silero VAD v5 (Local)</span>
+              <button
+                type="button"
+                className="card-heading-btn"
+                onClick={() => toggleSidebarSection('vad')}
+                title={sidebarCollapsed.vad ? 'Expand Silero VAD settings' : 'Collapse Silero VAD settings'}
+              >
+                {sidebarCollapsed.vad ? <ChevronDown size={13} /> : <ChevronUp size={13} />}
+                <span>Silero VAD v5 (Local)</span>
+              </button>
               <span className="badge badge-kept">Offline</span>
             </div>
+
+            {sidebarCollapsed.vad ? (
+              <div className="sidebar-collapsed-summary">
+                {currentPreset?.name ?? 'Custom'} · {Math.round(config.vadConfig.startThreshold * 100)}%/
+                {Math.round(config.vadConfig.endThreshold * 100)}% · {config.vadConfig.minSilenceMs} ms
+                {customVadCount > 0 ? ` · ${customVadCount} custom` : ''}
+              </div>
+            ) : (
+              <>
 
             <div className="form-field">
               <label className="form-label">Preset</label>
@@ -1660,12 +2209,22 @@ export default function App() {
                 <div className="check-sub">Requires OpenRouter transcription enabled</div>
               </div>
             </label>
+              </>
+            )}
           </section>
 
           {/* OpenRouter Transcription */}
           <section className="panel-card">
             <div className="card-heading">
-              <span>OpenRouter STT</span>
+              <button
+                type="button"
+                className="card-heading-btn"
+                onClick={() => toggleSidebarSection('stt')}
+                title={sidebarCollapsed.stt ? 'Expand OpenRouter STT settings' : 'Collapse OpenRouter STT settings'}
+              >
+                {sidebarCollapsed.stt ? <ChevronDown size={13} /> : <ChevronUp size={13} />}
+                <span>OpenRouter STT</span>
+              </button>
               <label
                 className="inline-toggle"
                 title="Automatically transcribe untranscribed files during Run Batch"
@@ -1681,6 +2240,17 @@ export default function App() {
                 <span>Auto in Batch</span>
               </label>
             </div>
+
+            {sidebarCollapsed.stt ? (
+              <div className="sidebar-collapsed-summary">
+                {stats.selectedModel?.name ?? config.transcribeOptions.model} ·{' '}
+                {config.transcribeOptions.language && config.transcribeOptions.language !== 'auto'
+                  ? config.transcribeOptions.language.toUpperCase()
+                  : 'Auto'}
+                {config.autoCutFillers ? ' · Fillers on' : ' · Fillers off'}
+              </div>
+            ) : (
+              <>
 
             {!config.transcribeEnabled && (
               <div className="check-sub" style={{ marginTop: -4 }}>
@@ -1866,13 +2436,34 @@ export default function App() {
                 )}
               </div>
             </div>
+              </>
+            )}
           </section>
 
           {/* Output & Execution */}
           <section className="panel-card">
             <div className="card-heading">
-              <span>Output & Execution</span>
+              <button
+                type="button"
+                className="card-heading-btn"
+                onClick={() => toggleSidebarSection('output')}
+                title={sidebarCollapsed.output ? 'Expand Output & Execution settings' : 'Collapse Output & Execution settings'}
+              >
+                {sidebarCollapsed.output ? <ChevronDown size={13} /> : <ChevronUp size={13} />}
+                <span>Output &amp; Execution</span>
+              </button>
             </div>
+
+            {sidebarCollapsed.output ? (
+              <div className="sidebar-collapsed-summary">
+                {config.audioFormat.toUpperCase()}
+                {isLossy ? ` ${config.bitrateKbps}k` : ''}
+                {config.normalizeLoudness ? ` · ${config.targetLufs} LUFS` : ''}
+                {enabledTranscriptExts.length > 0 ? ` · ${enabledTranscriptExts.join(', ')}` : ''} ·{' '}
+                {config.maxWorkers}w
+              </div>
+            ) : (
+              <>
 
             <div className="two-col">
               <div className="form-field">
@@ -2009,6 +2600,9 @@ export default function App() {
                     setConfig((prev) => ({ ...prev, namingPattern: e.target.value }))
                   }
                 />
+                <div className="naming-preview mono" title={`Preview: ${sampleOutputFileName}`}>
+                  → {sampleOutputFileName}
+                </div>
               </div>
               <div className="form-field">
                 <label className="form-label">If File Exists</label>
@@ -2082,25 +2676,29 @@ export default function App() {
                 <span>~{(config.maxWorkers * 0.55).toFixed(1)} GB est. RAM/hr</span>
               </div>
             </div>
+              </>
+            )}
           </section>
         </aside>
 
         {/* Right Queue & Inspector Area */}
         <section className="content-area">
-          {/* Batch Controls & KPI Progress Banner */}
-          <div className="panel-card">
+          {/* Batch Controls & KPI Progress Banner (compact when idle) */}
+          <div className={`panel-card batch-controls-card ${showExpandedBanner ? '' : 'is-idle'}`}>
             <div className="controls-row">
               <div className="row-gap wrap">
                 <button
                   className="btn btn-primary"
-                  disabled={snapshot.items.length === 0 || stats.selectedCount === 0 || snapshot.running}
-                  onClick={handleRunBatch}
+                  disabled={snapshot.items.length === 0 || snapshot.running}
+                  onClick={() => handleRunBatch()}
                   title={
                     !snapshot.running &&
-                    stats.pendingSelectedCount === 0 &&
-                    stats.completedSelectedCount > 0
-                      ? 'All checked files already completed — click to re-run them with current settings (Ctrl+Enter)'
-                      : 'Start processing checked queue items (Ctrl+Enter)'
+                    stats.pendingTargetCount === 0 &&
+                    stats.completedTargetCount > 0
+                      ? 'Target files already completed — click to re-run them with current settings (Ctrl+Enter)'
+                      : isMultiSelect
+                        ? `Start processing ${stats.targetCount} selected files (Ctrl+Enter)`
+                        : 'Start processing queued items (Ctrl+Enter)'
                   }
                 >
                   <Play size={14} />
@@ -2109,11 +2707,15 @@ export default function App() {
                       ? snapshot.paused
                         ? 'Paused'
                         : 'Running...'
-                      : stats.pendingSelectedCount > 0
-                        ? `Run Batch (${stats.pendingSelectedCount})`
-                        : stats.completedSelectedCount > 0
-                          ? `Re-run Batch (${stats.completedSelectedCount})`
-                          : 'Run Batch (0)'}
+                      : isMultiSelect
+                        ? stats.pendingTargetCount > 0
+                          ? `Run Selected (${stats.pendingTargetCount})`
+                          : `Re-run Selected (${stats.completedTargetCount})`
+                        : stats.pendingTargetCount > 0
+                          ? `Run Batch (${stats.pendingTargetCount})`
+                          : stats.completedTargetCount > 0
+                            ? `Re-run Batch (${stats.completedTargetCount})`
+                            : 'Run Batch (0)'}
                   </span>
                 </button>
 
@@ -2122,13 +2724,13 @@ export default function App() {
                   disabled={
                     snapshot.running ||
                     snapshot.items.length === 0 ||
-                    stats.untranscribedSelectedCount === 0
+                    stats.untranscribedTargetCount === 0
                   }
-                  onClick={handleTranscribeAll}
+                  onClick={() => handleTranscribeAll()}
                   title={
-                    stats.untranscribedSelectedCount === 0 && stats.selectedCount > 0
-                      ? 'All checked files already have transcripts cached'
-                      : `Transcribe ${stats.untranscribedSelectedCount} checked file(s) via ${stats.selectedModel?.name ?? config.transcribeOptions.model}` +
+                    stats.untranscribedTargetCount === 0 && stats.targetCount > 0
+                      ? 'All target files already have transcripts cached'
+                      : `Transcribe ${stats.untranscribedTargetCount} ${isMultiSelect ? 'selected' : 'queued'} file(s) via ${stats.selectedModel?.name ?? config.transcribeOptions.model}` +
                         (stats.transcribeAllEstCost !== null
                           ? ` (~$${stats.transcribeAllEstCost.toFixed(2)} est.)`
                           : '') +
@@ -2136,30 +2738,36 @@ export default function App() {
                   }
                 >
                   <Sparkles size={14} />
-                  <span>{`Transcribe (${stats.untranscribedSelectedCount})`}</span>
+                  <span>
+                    {isMultiSelect
+                      ? `Transcribe Selected (${stats.untranscribedTargetCount})`
+                      : `Transcribe (${stats.untranscribedTargetCount})`}
+                  </span>
                 </button>
 
-                <button
-                  className={`btn ${snapshot.running && snapshot.paused ? 'btn-primary' : ''}`}
-                  disabled={!snapshot.running}
-                  onClick={() =>
-                    snapshot.paused
-                      ? window.batchApi.resumeBatch()
-                      : window.batchApi.pauseBatch()
-                  }
-                >
-                  {snapshot.paused ? <Play size={14} /> : <Pause size={14} />}
-                  <span>{snapshot.paused ? 'Resume' : 'Pause'}</span>
-                </button>
+                {snapshot.running && (
+                  <>
+                    <button
+                      className={`btn ${snapshot.paused ? 'btn-primary' : ''}`}
+                      onClick={() =>
+                        snapshot.paused
+                          ? window.batchApi.resumeBatch()
+                          : window.batchApi.pauseBatch()
+                      }
+                    >
+                      {snapshot.paused ? <Play size={14} /> : <Pause size={14} />}
+                      <span>{snapshot.paused ? 'Resume' : 'Pause'}</span>
+                    </button>
 
-                <button
-                  className="btn btn-danger"
-                  disabled={!snapshot.running}
-                  onClick={() => window.batchApi.cancelBatch()}
-                >
-                  <Square size={13} />
-                  <span>Cancel</span>
-                </button>
+                    <button
+                      className="btn btn-danger"
+                      onClick={() => window.batchApi.cancelBatch()}
+                    >
+                      <Square size={13} />
+                      <span>Cancel</span>
+                    </button>
+                  </>
+                )}
 
                 {stats.failCount > 0 && !snapshot.running && (
                   <button className="btn btn-danger" onClick={handleRetryFailed}>
@@ -2170,6 +2778,15 @@ export default function App() {
               </div>
 
               <div className="row-gap wrap">
+                {!showExpandedBanner && (
+                  <span className="idle-status-note">
+                    {snapshot.items.length === 0
+                      ? 'Drop audio, video, folders, or .ttrim projects below'
+                      : isMultiSelect
+                        ? `${selectedItems.length} selected · right-click for batch actions`
+                        : `${snapshot.items.length} queued · double-click to edit, right-click for actions`}
+                  </span>
+                )}
                 {config.outputDir && (
                   <button
                     className="btn btn-sm"
@@ -2179,152 +2796,129 @@ export default function App() {
                     <span>Open Output</span>
                   </button>
                 )}
-                <button
-                  className="btn btn-sm"
-                  disabled={snapshot.running || stats.doneCount + stats.skippedCount + stats.warnCount === 0}
-                  onClick={() => window.batchApi.clearCompleted()}
-                >
-                  Clear Done
-                </button>
-                <button
-                  className="btn btn-sm"
-                  disabled={snapshot.running || snapshot.items.length === 0}
-                  onClick={() => {
-                    const completedOrEdited = snapshot.items.filter(
-                      (i) => i.status !== 'queued' || i.outputs.length > 0
-                    ).length;
-                    if (completedOrEdited === 0) {
-                      window.batchApi.resetAll();
-                      return;
-                    }
-                    setConfirmDialog({
-                      title: 'Reset Queue Statuses?',
-                      message: `Reset all ${snapshot.items.length} queue item${snapshot.items.length === 1 ? '' : 's'} back to Queued? Cached VAD, transcripts, and editor edits are preserved, but output links will be cleared.`,
-                      confirmLabel: 'Reset Queue',
-                      onConfirm: async () => {
-                        await window.batchApi.resetAll();
-                        showToast('Reset queue statuses to Queued.');
-                      },
-                    });
-                  }}
-                >
-                  Reset Queue
-                </button>
+                {showExpandedBanner && (
+                  <>
+                    <button
+                      className="btn btn-sm"
+                      disabled={
+                        snapshot.running ||
+                        stats.doneCount + stats.skippedCount + stats.warnCount === 0
+                      }
+                      onClick={() => window.batchApi.clearCompleted()}
+                    >
+                      Clear Done
+                    </button>
+                    <button
+                      className="btn btn-sm"
+                      disabled={snapshot.running || snapshot.items.length === 0}
+                      onClick={() => {
+                        const completedOrEdited = snapshot.items.filter(
+                          (i) => i.status !== 'queued' || i.outputs.length > 0
+                        ).length;
+                        if (completedOrEdited === 0) {
+                          window.batchApi.resetAll();
+                          return;
+                        }
+                        setConfirmDialog({
+                          title: 'Reset Queue Statuses?',
+                          message: `Reset all ${snapshot.items.length} queue item${snapshot.items.length === 1 ? '' : 's'} back to Queued? Cached VAD, transcripts, and editor edits are preserved, but output links will be cleared.`,
+                          confirmLabel: 'Reset Queue',
+                          onConfirm: async () => {
+                            await window.batchApi.resetAll();
+                            showToast('Reset queue statuses to Queued.');
+                          },
+                        });
+                      }}
+                    >
+                      Reset Queue
+                    </button>
+                  </>
+                )}
               </div>
             </div>
 
-            <div className="progress-block">
-              <div className="progress-labels">
-                <span>
-                  {snapshot.running
-                    ? snapshot.paused
-                      ? `Paused — ${stats.doneCount} of ${snapshot.items.length} completed`
-                      : `Processing (${snapshot.activeWorkers} active worker${snapshot.activeWorkers === 1 ? '' : 's'}) — ${stats.doneCount} of ${snapshot.items.length} done`
-                    : snapshot.items.length === 0
-                      ? 'Drop audio, video, folders, or .ttrim projects below to build a batch queue'
-                      : `Ready — ${stats.doneCount} completed${stats.skippedCount ? ` · ${stats.skippedCount} skipped` : ''}${stats.warnCount ? ` · ${stats.warnCount} warning` : ''}${stats.failCount ? ` · ${stats.failCount} failed` : ''}`}
-                </span>
-                <span className="mono">{stats.avgPct}%</span>
-              </div>
-              <div className="progress-track">
-                <div className="progress-fill" style={{ width: `${stats.avgPct}%` }} />
-              </div>
-            </div>
+            {showExpandedBanner && (
+              <>
+                <div className="progress-block">
+                  <div className="progress-labels">
+                    <span>
+                      {snapshot.running
+                        ? snapshot.paused
+                          ? `Paused — ${stats.doneCount} of ${snapshot.items.length} completed`
+                          : `Processing (${snapshot.activeWorkers} active worker${snapshot.activeWorkers === 1 ? '' : 's'}) — ${stats.doneCount} of ${snapshot.items.length} done`
+                        : `Ready — ${stats.doneCount} completed${stats.skippedCount ? ` · ${stats.skippedCount} skipped` : ''}${stats.warnCount ? ` · ${stats.warnCount} warning` : ''}${stats.failCount ? ` · ${stats.failCount} failed` : ''}`}
+                    </span>
+                    <span className="mono">{stats.avgPct}%</span>
+                  </div>
+                  <div className="progress-track">
+                    <div className="progress-fill" style={{ width: `${stats.avgPct}%` }} />
+                  </div>
+                </div>
 
-            <div className="kpi-grid">
-              <div className="kpi-box">
-                <span className="kpi-label">Completed</span>
-                <strong className="kpi-val">
-                  {stats.doneCount} / {snapshot.items.length}
-                </strong>
-              </div>
-              <div className="kpi-box">
-                <span className="kpi-label">Silence & Fillers Cut</span>
-                <strong className="kpi-val" style={{ color: 'var(--kept)' }}>
-                  {stats.savedSec > 0
-                    ? `-${formatDurationHuman(stats.savedSec)} (${stats.savedPct}%)`
-                    : '—'}
-                </strong>
-              </div>
-              <div className="kpi-box">
-                <span className="kpi-label">Active Workers</span>
-                <strong className="kpi-val">
-                  {snapshot.activeWorkers} / {config.maxWorkers}
-                </strong>
-              </div>
-              <div className="kpi-box">
-                <span className="kpi-label">Warnings / Errors</span>
-                <strong
-                  className="kpi-val"
-                  style={{
-                    color:
-                      stats.failCount > 0
-                        ? 'var(--cut)'
-                        : stats.warnCount > 0
-                          ? 'var(--warn)'
-                          : 'var(--text-secondary)',
-                  }}
-                >
-                  {stats.warnCount + stats.failCount === 0
-                    ? 'None'
-                    : `${stats.warnCount} warn · ${stats.failCount} err`}
-                </strong>
-              </div>
-            </div>
+                <div className="kpi-grid">
+                  <div className="kpi-box">
+                    <span className="kpi-label">Completed</span>
+                    <strong className="kpi-val">
+                      {stats.doneCount} / {snapshot.items.length}
+                    </strong>
+                  </div>
+                  <div className="kpi-box">
+                    <span className="kpi-label">Silence & Fillers Cut</span>
+                    <strong className="kpi-val" style={{ color: 'var(--kept)' }}>
+                      {stats.savedSec > 0
+                        ? `-${formatDurationHuman(stats.savedSec)} (${stats.savedPct}%)`
+                        : '—'}
+                    </strong>
+                  </div>
+                  <div className="kpi-box">
+                    <span className="kpi-label">Active Workers</span>
+                    <strong className="kpi-val">
+                      {snapshot.activeWorkers} / {config.maxWorkers}
+                    </strong>
+                  </div>
+                  <div className="kpi-box">
+                    <span className="kpi-label">Warnings / Errors</span>
+                    <strong
+                      className="kpi-val"
+                      style={{
+                        color:
+                          stats.failCount > 0
+                            ? 'var(--cut)'
+                            : stats.warnCount > 0
+                              ? 'var(--warn)'
+                              : 'var(--text-secondary)',
+                      }}
+                    >
+                      {stats.warnCount + stats.failCount === 0
+                        ? 'None'
+                        : `${stats.warnCount} warn · ${stats.failCount} err`}
+                    </strong>
+                  </div>
+                </div>
+              </>
+            )}
           </div>
 
           {/* Queue Card */}
           <div className="panel-card queue-card">
             <div className="queue-toolbar">
               <div className="row-gap wrap">
-                <button className="btn btn-sm" onClick={() => handlePickFiles('media')}>
+                <button
+                  className="btn btn-sm"
+                  onClick={() => handlePickFiles('all')}
+                  title="Add audio, video, or .ttrim project files (Ctrl+O)"
+                >
                   <FilePlus2 size={13} />
                   <span>Add Files</span>
                 </button>
-                <button className="btn btn-sm" onClick={handlePickFolders}>
+                <button
+                  className="btn btn-sm"
+                  onClick={handlePickFolders}
+                  title="Scan a folder and its subfolders recursively (Ctrl+Shift+O)"
+                >
                   <FolderPlus size={13} />
                   <span>Add Folder</span>
                 </button>
-                <button className="btn btn-sm" onClick={() => handlePickFiles('projects')}>
-                  <FileAudio size={13} />
-                  <span>Add .ttrim</span>
-                </button>
-                {snapshot.items.length > 0 && !snapshot.running && (
-                  <button
-                    className="btn btn-sm btn-ghost"
-                    disabled={stats.selectedCount === 0}
-                    title="Remove all checked files from the queue"
-                    onClick={() => {
-                      const checked = snapshot.items.filter((i) => i.selected);
-                      const needsConfirm =
-                        checked.length > 1 ||
-                        checked.some(
-                          (i) => i.edited || i.hasCustomVad || i.hasTranscript || i.manualOverrideCount > 0
-                        );
-                      const doRemove = async () => {
-                        const next = await window.batchApi.removeSelected();
-                        setSnapshot(next);
-                        if (next.items.length === 0) {
-                          setBatchProjectPath(null);
-                          setProjectDirty(false);
-                        }
-                      };
-                      if (!needsConfirm) {
-                        void doRemove();
-                        return;
-                      }
-                      setConfirmDialog({
-                        title: `Remove ${checked.length} Checked File${checked.length === 1 ? '' : 's'}?`,
-                        message: `Remove ${checked.length} checked item${checked.length === 1 ? '' : 's'} from the queue (source files on disk are not deleted, but cached transcripts and unsaved edits for removed items will be discarded).`,
-                        confirmLabel: `Remove ${checked.length} File${checked.length === 1 ? '' : 's'}`,
-                        danger: true,
-                        onConfirm: doRemove,
-                      });
-                    }}
-                  >
-                    Remove Checked{stats.selectedCount > 0 ? ` (${stats.selectedCount})` : ''}
-                  </button>
-                )}
                 {scanning && (
                   <span className="badge badge-running" style={{ textTransform: 'none' }}>
                     <RefreshCw size={11} />
@@ -2335,16 +2929,28 @@ export default function App() {
 
               <div className="row-gap wrap">
                 <div className="filter-tabs">
-                  {(['all', 'active', 'done', 'issues'] as QueueFilter[]).map((f) => (
-                    <button
-                      key={f}
-                      type="button"
-                      className={`filter-tab ${filter === f ? 'active' : ''}`}
-                      onClick={() => setFilter(f)}
-                    >
-                      {f[0].toUpperCase() + f.slice(1)}
-                    </button>
-                  ))}
+                  {(['all', 'active', 'done', 'issues'] as QueueFilter[]).map((f) => {
+                    const count = filterCounts[f];
+                    const issueClass =
+                      f === 'issues' && count > 0
+                        ? stats.failCount > 0
+                          ? 'has-errors'
+                          : 'has-issues'
+                        : '';
+                    return (
+                      <button
+                        key={f}
+                        type="button"
+                        className={`filter-tab ${filter === f ? 'active' : ''} ${issueClass}`}
+                        onClick={() => setFilter(f)}
+                      >
+                        <span>{f[0].toUpperCase() + f.slice(1)}</span>
+                        {snapshot.items.length > 0 && (
+                          <span className="filter-count">{count}</span>
+                        )}
+                      </button>
+                    );
+                  })}
                 </div>
                 <input
                   className="input search-input"
@@ -2450,7 +3056,7 @@ export default function App() {
                     </div>
                   )}
 
-                <div className="empty-dropzone" onClick={() => handlePickFiles('media')}>
+                <div className="empty-dropzone" onClick={() => handlePickFiles('all')}>
                   <Upload size={28} style={{ color: 'var(--accent)', opacity: 0.9 }} />
                   <div className="empty-title">
                     {scanning
@@ -2477,7 +3083,6 @@ export default function App() {
                   }
                 >
                   <colgroup>
-                    <col style={{ width: SELECT_COLUMN_WIDTH }} />
                     <col style={columnWidths ? { width: columnWidths.source } : undefined} />
                     <col
                       style={{
@@ -2500,25 +3105,10 @@ export default function App() {
                           : DEFAULT_QUEUE_COLUMN_WIDTHS.status,
                       }}
                     />
-                    <col
-                      style={{
-                        width: columnWidths
-                          ? columnWidths.actions
-                          : DEFAULT_QUEUE_COLUMN_WIDTHS.actions,
-                      }}
-                    />
                     {columnWidths && <col />}
                   </colgroup>
                   <thead>
                     <tr>
-                      <th className="th-check">
-                        <input
-                          type="checkbox"
-                          checked={allSelected}
-                          disabled={snapshot.running}
-                          onChange={(e) => window.batchApi.setAllSelected(e.target.checked)}
-                        />
-                      </th>
                       <th
                         ref={(el) => {
                           headerRefs.current.source = el;
@@ -2639,33 +3229,12 @@ export default function App() {
                           onClick={(e) => e.stopPropagation()}
                         />
                       </th>
-                      <th
-                        ref={(el) => {
-                          headerRefs.current.actions = el;
-                        }}
-                        className={`resizable-th th-static th-right ${resizingCol === 'actions' ? 'resizing' : ''}`}
-                      >
-                        <span className="th-label">Actions</span>
-                        <div
-                          className="col-resize-handle"
-                          role="separator"
-                          aria-orientation="vertical"
-                          aria-label="Resize Actions column"
-                          title="Drag to resize column (double-click to reset, Shift+double-click to reset all)"
-                          onPointerDown={(e) => handleResizeStart(e, 'actions')}
-                          onDoubleClick={(e) => {
-                            e.stopPropagation();
-                            handleResetColumnWidth('actions', e.shiftKey);
-                          }}
-                          onClick={(e) => e.stopPropagation()}
-                        />
-                      </th>
                       {columnWidths && <th className="th-spacer" aria-hidden="true" />}
                     </tr>
                   </thead>
                   <tbody>
                     {filteredItems.map((item) => {
-                      const isSel = inspectedItem?.id === item.id;
+                      const isSel = selectedIdSet.has(item.id);
                       const savedPct =
                         item.trimmedDurationSec !== null && item.durationSec > 0
                           ? Math.round(
@@ -2679,20 +3248,11 @@ export default function App() {
                           key={item.id}
                           data-item-id={item.id}
                           className={isSel ? 'selected' : ''}
-                          title="Double-click or press Enter to open in interactive editor"
-                          onClick={() => setSelectedItemId(item.id)}
+                          title="Double-click to edit · Right-click for batch actions · Ctrl/Shift-click to multi-select"
+                          onClick={(e) => handleRowClick(item.id, e)}
+                          onContextMenu={(e) => handleRowContextMenu(item.id, e)}
                           onDoubleClick={() => handleOpenInEditor(item.id)}
                         >
-                          <td onClick={(e) => e.stopPropagation()}>
-                            <input
-                              type="checkbox"
-                              checked={item.selected}
-                              disabled={item.status === 'running'}
-                              onChange={(e) =>
-                                window.batchApi.setItemSelected(item.id, e.target.checked)
-                              }
-                            />
-                          </td>
                           <td>
                             <div className="file-cell-name">
                               <span title={item.filePath}>{item.fileName}</span>
@@ -2811,36 +3371,6 @@ export default function App() {
                               {item.status}
                             </span>
                           </td>
-                          <td style={{ textAlign: 'right' }} onClick={(e) => e.stopPropagation()}>
-                            <div className="row-gap" style={{ justifyContent: 'flex-end' }}>
-                              <button
-                                className="btn btn-sm"
-                                title="Open in interactive editor (or double-click row)"
-                                disabled={snapshot.running}
-                                onClick={() => handleOpenInEditor(item.id)}
-                              >
-                                <Pencil size={12} />
-                                <span>Edit</span>
-                              </button>
-                              {item.outputs.length > 0 && (
-                                <button
-                                  className="btn btn-sm"
-                                  title="Reveal output in Explorer"
-                                  onClick={() => handleShowInFolderWithFeedback(item.outputs[0])}
-                                >
-                                  <FolderOpen size={12} />
-                                </button>
-                              )}
-                              <button
-                                className="btn btn-sm btn-ghost"
-                                title="Remove from queue"
-                                disabled={item.status === 'running'}
-                                onClick={() => window.batchApi.removeItem(item.id)}
-                              >
-                                <X size={13} />
-                              </button>
-                            </div>
-                          </td>
                           {columnWidths && <td className="td-spacer" aria-hidden="true" />}
                         </tr>
                       );
@@ -2848,7 +3378,7 @@ export default function App() {
                     {filteredItems.length === 0 && (
                       <tr>
                         <td
-                          colSpan={columnWidths ? 7 : 6}
+                          colSpan={columnWidths ? 5 : 4}
                           style={{ textAlign: 'center', padding: 24, color: 'var(--text-muted)' }}
                         >
                           No queue items match the current filter.
@@ -2861,8 +3391,74 @@ export default function App() {
             )}
           </div>
 
-          {/* Per-File Inspector */}
-          {inspectedItem && (
+          {/* Selection-Aware File Inspector / Multi-Selection Summary */}
+          {snapshot.items.length > 0 && (isMultiSelect ? (
+            <div className="panel-card inspector-card">
+              <div className="inspector-header">
+                <div className="row-gap" style={{ minWidth: 0 }}>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-icon btn-sm"
+                    style={{ width: 22, height: 22 }}
+                    title={inspectorCollapsed ? 'Expand Selection Summary' : 'Collapse Selection Summary'}
+                    onClick={() => setInspectorCollapsed((v) => !v)}
+                  >
+                    {inspectorCollapsed ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+                  </button>
+                  <span className="card-heading-inline">Selection Summary</span>
+                  <span className="sep">·</span>
+                  <strong>{stats.selectionSummary.count} files selected</strong>
+                </div>
+                <span className="idle-status-note">Right-click selection for batch actions</span>
+              </div>
+
+              {!inspectorCollapsed && (
+                <div className="selection-summary-grid">
+                  <div className="kpi-box">
+                    <span className="kpi-label">Total Audio</span>
+                    <strong className="kpi-val">
+                      {formatDurationHuman(stats.selectionSummary.totalDur)}
+                    </strong>
+                  </div>
+                  <div className="kpi-box">
+                    <span className="kpi-label">Est. Trimmed / Saved</span>
+                    <strong
+                      className="kpi-val"
+                      style={{
+                        color:
+                          stats.selectionSummary.savedSec > 0
+                            ? 'var(--kept)'
+                            : 'var(--text-secondary)',
+                      }}
+                    >
+                      {stats.selectionSummary.previewedCount > 0
+                        ? `-${formatDurationHuman(stats.selectionSummary.savedSec)} (${stats.selectionSummary.savedPct}%)`
+                        : 'Not analyzed yet'}
+                    </strong>
+                  </div>
+                  <div className="kpi-box">
+                    <span className="kpi-label">Transcripts</span>
+                    <strong className="kpi-val">
+                      {stats.selectionSummary.transcribedCount} / {stats.selectionSummary.count} cached
+                      {stats.selectionSummary.transcribeEstCost !== null
+                        ? ` · ~$${stats.selectionSummary.transcribeEstCost.toFixed(2)}`
+                        : ''}
+                    </strong>
+                  </div>
+                  <div className="kpi-box">
+                    <span className="kpi-label">VAD &amp; Status</span>
+                    <strong className="kpi-val">
+                      {stats.selectionSummary.customVadCount} custom VAD ·{' '}
+                      {stats.selectionSummary.doneCount} done
+                      {stats.selectionSummary.editedCount > 0
+                        ? ` · ${stats.selectionSummary.editedCount} edited`
+                        : ''}
+                    </strong>
+                  </div>
+                </div>
+              )}
+            </div>
+          ) : inspectedItem ? (
             <div className="panel-card inspector-card">
               <div className="inspector-header">
                 <div className="row-gap" style={{ minWidth: 0 }}>
@@ -2883,42 +3479,35 @@ export default function App() {
                   </span>
                 </div>
                 <div className="row-gap">
-                  {inspectedItem.hasCustomVad && !snapshot.running && (
+                  <div className="audition-pill">
                     <button
+                      type="button"
                       className="btn btn-sm"
-                      title="Discard custom VAD override and re-attach to Batch sidebar default"
-                      onClick={() =>
-                        window.batchApi
-                          .resetItemVad(inspectedItem.id, config.vadConfig)
-                          .then((next) => {
-                            setSnapshot(next);
-                            showToast(`Reset ${inspectedItem.fileName} to inherit Batch VAD.`);
-                          })
-                      }
+                      disabled={snapshot.running || auditionState?.loading}
+                      title="Quick-audition source audio without opening Editor (Space)"
+                      onClick={() => void handleToggleAudition(inspectedItem)}
                     >
-                      <RotateCcw size={12} />
-                      <span>Reset VAD to Batch</span>
+                      {auditionState?.itemId === inspectedItem.id && auditionState.playing ? (
+                        <Pause size={12} />
+                      ) : (
+                        <Play size={12} />
+                      )}
+                      <span>
+                        {auditionState?.itemId === inspectedItem.id && auditionState.loading
+                          ? 'Loading...'
+                          : auditionState?.itemId === inspectedItem.id && auditionState.playing
+                            ? 'Pause'
+                            : 'Audition'}
+                      </span>
                     </button>
-                  )}
-                  <button
-                    className="btn btn-sm btn-primary"
-                    disabled={snapshot.running}
-                    onClick={() => handleOpenInEditor(inspectedItem.id)}
-                  >
-                    <Pencil size={12} />
-                    <span>Open in Editor</span>
-                  </button>
-                  <button
-                    className="btn btn-sm"
-                    onClick={() =>
-                      handleShowInFolderWithFeedback(
-                        inspectedItem.outputs[0] || inspectedItem.filePath
-                      )
-                    }
-                  >
-                    <FolderOpen size={12} />
-                    <span>Show in Explorer</span>
-                  </button>
+                    {auditionState?.itemId === inspectedItem.id && (
+                      <span className="audition-time mono">
+                        {formatClockTime(auditionState.currentTime)} /{' '}
+                        {formatClockTime(auditionState.duration || inspectedItem.durationSec)}
+                      </span>
+                    )}
+                  </div>
+                  <span className="idle-status-note">Double-click to edit · Right-click for actions</span>
                 </div>
               </div>
 
@@ -2983,9 +3572,55 @@ export default function App() {
                 </>
               )}
             </div>
-          )}
+          ) : null)}
         </section>
       </div>
+
+          <audio
+            ref={auditionAudioRef}
+            style={{ display: 'none' }}
+            onTimeUpdate={(e) => {
+              const t = e.currentTarget.currentTime;
+              const d = Number.isFinite(e.currentTarget.duration) ? e.currentTarget.duration : 0;
+              setAuditionState((prev) =>
+                prev ? { ...prev, currentTime: t, duration: d || prev.duration } : null
+              );
+            }}
+            onEnded={() =>
+              setAuditionState((prev) => (prev ? { ...prev, playing: false, currentTime: 0 } : null))
+            }
+          />
+
+          {contextMenu && selectedItems.length > 0 && (
+            <QueueContextMenu
+              x={contextMenu.x}
+              y={contextMenu.y}
+              items={selectedItems}
+              running={snapshot.running}
+              presets={allPresets}
+              transcribeEstCost={stats.selectionSummary.transcribeEstCost}
+              onClose={() => setContextMenu(null)}
+              onOpenEditor={(id) => void handleOpenInEditor(id)}
+              onRunSelected={(items) => void handleRunBatch(items)}
+              onAnalyzeVadSelected={(items) => void handleAnalyzeVad(items)}
+              onTranscribeSelected={(items) => void handleTranscribeAll(items)}
+              onApplyFillerCuts={(items) => void handleApplyFillerCuts(items)}
+              onOpenPhraseCut={(items) => setPhraseCutItems(items)}
+              onApplyVadPreset={(items, preset) => void handleApplyVadPresetToItems(items, preset)}
+              onResetVadToBatch={(items) => void handleResetVadToBatchItems(items)}
+              onResetStatusToQueued={(items) => void handleResetStatusItems(items)}
+              onShowInExplorer={handleShowInFolderWithFeedback}
+              onRemoveItems={handleRemoveItems}
+            />
+          )}
+
+          {phraseCutItems && (
+            <BatchPhraseCutModal
+              items={phraseCutItems}
+              onClose={() => setPhraseCutItems(null)}
+              onCutPhrase={(phrase) => handleCutPhraseInItems(phraseCutItems, phrase)}
+            />
+          )}
 
           {/* Drag Overlay */}
           {isDragging && (

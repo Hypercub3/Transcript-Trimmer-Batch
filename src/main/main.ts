@@ -20,7 +20,7 @@ import {
 } from '../shared/types';
 import { BatchRunner, scanInputPathsWithStates, writeTranscriptOutputs } from './batchRunner';
 import { parseBatchCliArgs, runHeadlessBatchCli } from './cli';
-import { exportTrimmedAudio, prunePlaybackCache } from './ffmpeg';
+import { exportTrimmedAudio, ensurePlaybackFile, prunePlaybackCache } from './ffmpeg';
 import { listOpenRouterSttModels, transcribeWithOpenRouter } from './openrouter';
 import { configurePortablePaths } from './portable';
 import {
@@ -403,7 +403,11 @@ function registerIpcHandlers(): void {
     const existing = new Set(runner.getSnapshot().items.map((i) => i.filePath));
     const scanned = await scanInputPathsWithStates(paths, existing);
     const added = runner.addItems(scanned.items, scanned.initialWorkStates);
-    return { addedCount: added.length, snapshot: runner.getSnapshot() };
+    return {
+      addedCount: added.length,
+      addedIds: added.map((i) => i.id),
+      snapshot: runner.getSnapshot(),
+    };
   });
 
   ipcMain.handle('batch:removeItem', (_evt, id: string) => {
@@ -442,6 +446,18 @@ function registerIpcHandlers(): void {
     return runner.getSnapshot();
   });
 
+  ipcMain.handle('batch:removeItems', (_evt, itemIds: string[]) => {
+    const runner = getOrCreateRunner();
+    runner.removeItems(itemIds);
+    return runner.getSnapshot();
+  });
+
+  ipcMain.handle('batch:resetItems', (_evt, itemIds: string[]) => {
+    const runner = getOrCreateRunner();
+    const count = runner.resetItemsToQueued(itemIds);
+    return { count, snapshot: runner.getSnapshot() };
+  });
+
   ipcMain.handle('batch:resetFailed', () => {
     const runner = getOrCreateRunner();
     const count = runner.resetFailedToQueued();
@@ -461,13 +477,97 @@ function registerIpcHandlers(): void {
     }
   );
 
+  ipcMain.handle(
+    'batch:resetItemsVad',
+    (_evt, params: { itemIds: string[]; batchVadConfig: VadConfig }) => {
+      return getOrCreateRunner().resetItemsVadToBatch(params.itemIds, params.batchVadConfig);
+    }
+  );
+
+  ipcMain.handle(
+    'batch:applyCustomVad',
+    (_evt, params: { itemIds: string[]; vadConfig: VadConfig; presetName?: string }) => {
+      return getOrCreateRunner().applyCustomVadToItems(
+        params.itemIds,
+        params.vadConfig,
+        params.presetName
+      );
+    }
+  );
+
+  ipcMain.handle(
+    'batch:applyFillerCuts',
+    (_evt, params: { itemIds: string[]; fillerWords: string[]; batchVadConfig: VadConfig }) => {
+      return getOrCreateRunner().applyFillerCutsToItems(
+        params.itemIds,
+        params.fillerWords,
+        params.batchVadConfig
+      );
+    }
+  );
+
+  ipcMain.handle(
+    'batch:countPhraseMatches',
+    (_evt, params: { itemIds: string[]; phrase: string }) => {
+      return getOrCreateRunner().countPhraseMatchesInItems(params.itemIds, params.phrase);
+    }
+  );
+
+  ipcMain.handle(
+    'batch:cutPhrase',
+    (_evt, params: { itemIds: string[]; phrase: string; batchVadConfig: VadConfig }) => {
+      return getOrCreateRunner().cutPhraseInItems(
+        params.itemIds,
+        params.phrase,
+        params.batchVadConfig
+      );
+    }
+  );
+
+  ipcMain.handle(
+    'batch:analyzeVad',
+    async (_evt, config: BatchJobConfig, opts?: { itemIds?: string[] }) => {
+      const runner = getOrCreateRunner();
+      return runner.analyzeVad(config, opts);
+    }
+  );
+
+  const DIRECT_PLAYABLE_EXTS = new Set([
+    '.wav',
+    '.mp3',
+    '.m4a',
+    '.flac',
+    '.ogg',
+    '.aac',
+    '.opus',
+    '.webm',
+    '.mp4',
+  ]);
+
+  ipcMain.handle('queue:getAuditionUrl', async (_evt, itemId: string) => {
+    const runner = getOrCreateRunner();
+    const { sourceFilePath, durationSec } = await runner.resolveAuditionSource(itemId);
+    const ext = path.extname(sourceFilePath).toLowerCase();
+    const playablePath = DIRECT_PLAYABLE_EXTS.has(ext)
+      ? sourceFilePath
+      : await ensurePlaybackFile(sourceFilePath, true, durationSec);
+    return {
+      url: registerPlaybackUrl(playablePath),
+      durationSec,
+    };
+  });
+
   ipcMain.handle('batch:recomputeInherited', (_evt, batchVadConfig: VadConfig) => {
     return getOrCreateRunner().recomputeInheritedPreviews(batchVadConfig);
   });
 
   ipcMain.handle(
     'batch:start',
-    async (_evt, config: BatchJobConfig, opts?: { rerunCompleted?: boolean }) => {
+    async (
+      _evt,
+      config: BatchJobConfig,
+      opts?: { rerunCompleted?: boolean; itemIds?: string[] }
+    ) => {
       savePersistedSettings({
         lastModel: config.transcribeOptions.model,
         lastBatchConfig: config,
@@ -477,14 +577,17 @@ function registerIpcHandlers(): void {
     }
   );
 
-  ipcMain.handle('batch:transcribeAll', async (_evt, config: BatchJobConfig) => {
-    savePersistedSettings({
-      lastModel: config.transcribeOptions.model,
-      lastBatchConfig: config,
-    });
-    const runner = getOrCreateRunner();
-    return runner.transcribeAll(config);
-  });
+  ipcMain.handle(
+    'batch:transcribeAll',
+    async (_evt, config: BatchJobConfig, opts?: { itemIds?: string[] }) => {
+      savePersistedSettings({
+        lastModel: config.transcribeOptions.model,
+        lastBatchConfig: config,
+      });
+      const runner = getOrCreateRunner();
+      return runner.transcribeAll(config, opts);
+    }
+  );
 
   ipcMain.handle('batch:pause', () => {
     const runner = getOrCreateRunner();

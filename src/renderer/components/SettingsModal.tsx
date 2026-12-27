@@ -10,6 +10,7 @@ interface SettingsModalProps {
     defaultFillerWords?: string[];
     theme?: 'dark' | 'light';
     startupBehavior?: StartupBehavior;
+    autoAnalyzeVadOnAdd?: boolean;
   }) => Promise<void>;
   onTestOpenRouter: () => Promise<{ ok: boolean; message: string }>;
 }
@@ -26,6 +27,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [theme, setTheme] = useState<'dark' | 'light'>(settings.theme);
   const [startupBehavior, setStartupBehavior] = useState<StartupBehavior>(
     settings.startupBehavior
+  );
+  const [autoAnalyzeVadOnAdd, setAutoAnalyzeVadOnAdd] = useState<boolean>(
+    settings.autoAnalyzeVadOnAdd
   );
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
@@ -84,6 +88,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       defaultFillerWords: parsedFillers.length > 0 ? parsedFillers : settings.defaultFillerWords,
       theme,
       startupBehavior,
+      autoAnalyzeVadOnAdd,
     });
     onClose();
   };
@@ -184,6 +189,23 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 ? 'Shows a prompt on launch to restore your last batch queue, settings, and per-file edits.'
                 : 'Skips the restore prompt and opens directly to a clean empty batch queue.'}
             </div>
+          </div>
+
+          <div className="form-field">
+            <label className="check-row boxed">
+              <input
+                type="checkbox"
+                checked={autoAnalyzeVadOnAdd}
+                onChange={(e) => setAutoAnalyzeVadOnAdd(e.target.checked)}
+              />
+              <div>
+                <div className="check-title">Run Silero VAD automatically when files are added</div>
+                <div className="check-sub">
+                  Pre-analyzes newly added files offline so trimmed duration estimates and cut maps
+                  appear immediately without exporting audio.
+                </div>
+              </div>
+            </label>
           </div>
 
           <div className="form-field">
