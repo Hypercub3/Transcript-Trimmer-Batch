@@ -42,7 +42,6 @@ import {
   BatchFileItem,
   BatchJobConfig,
   BatchRunnerSnapshot,
-  BatchWorkflowMode,
   BUILTIN_VAD_PRESETS,
   DEFAULT_BATCH_CONFIG,
   DEFAULT_FILLER_WORDS,
@@ -60,9 +59,12 @@ import { formatClockTime, formatDurationHuman, vadConfigsEqual } from '@shared/t
 import {
   clampColumnWidth,
   DEFAULT_QUEUE_COLUMN_WIDTHS,
+  extractContentMatchSnippet,
+  filterQueueItems,
   MIN_QUEUE_COLUMN_WIDTHS,
   nextSortState,
   QueueColumnWidths,
+  QueueFilterTab,
   QueueSortField,
   QueueSortState,
   RESIZABLE_COLUMN_IDS,
@@ -79,7 +81,7 @@ import { ShortcutsModal } from './components/ShortcutsModal';
 import { ConfirmDialogState, ConfirmModal } from './components/ConfirmModal';
 import { FileEditorView } from './components/FileEditorView';
 
-type QueueFilter = 'all' | 'active' | 'done' | 'issues';
+type QueueFilter = QueueFilterTab;
 
 const QUEUE_SORT_STORAGE_KEY = 'ttrim-batch.queueSort.v1';
 const QUEUE_COL_WIDTHS_STORAGE_KEY = 'ttrim-batch.queueColWidths.v1';
@@ -386,6 +388,7 @@ export default function App() {
       setConfig((prev) => ({
         ...prev,
         ...(s.lastBatchConfig ?? {}),
+        workflowMode: 'trim-export',
         vadConfig: {
           ...prev.vadConfig,
           ...(s.lastBatchConfig?.vadConfig ?? {}),
@@ -443,6 +446,7 @@ export default function App() {
       setConfig((prev) => ({
         ...prev,
         ...restored.config,
+        workflowMode: 'trim-export',
         vadConfig: { ...prev.vadConfig, ...restored.config.vadConfig },
         transcribeOptions: { ...prev.transcribeOptions, ...restored.config.transcribeOptions },
         exportTranscripts: { ...prev.exportTranscripts, ...restored.config.exportTranscripts },
@@ -562,6 +566,7 @@ export default function App() {
         setConfig((prev) => ({
           ...prev,
           ...loaded.config,
+          workflowMode: 'trim-export',
           vadConfig: { ...prev.vadConfig, ...loaded.config.vadConfig },
           transcribeOptions: { ...prev.transcribeOptions, ...loaded.config.transcribeOptions },
           exportTranscripts: { ...prev.exportTranscripts, ...loaded.config.exportTranscripts },
@@ -808,7 +813,6 @@ export default function App() {
 
     if (
       config.transcribeEnabled &&
-      config.workflowMode !== 'export-ttrim' &&
       !settings.hasApiKey &&
       selectedItems.some((i) => !i.isProject && !i.hasTranscript)
     ) {
@@ -986,7 +990,7 @@ export default function App() {
     const transcribeAllEstCost =
       ratePerMin !== null && billableSec > 0 ? (billableSec / 60) * ratePerMin : null;
     const estCost =
-      config.transcribeEnabled && config.workflowMode !== 'export-ttrim' && ratePerMin !== null
+      config.transcribeEnabled && ratePerMin !== null
         ? (billableSec / 60) * ratePerMin
         : null;
 
@@ -1013,27 +1017,12 @@ export default function App() {
       estCost,
       selectedModel,
     };
-  }, [snapshot.items, models, config.transcribeEnabled, config.transcribeOptions.model, config.workflowMode]);
+  }, [snapshot.items, models, config.transcribeEnabled, config.transcribeOptions.model]);
 
-  const filteredItems = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    return sortedItems.filter((item) => {
-      if (filter === 'active' && item.status !== 'running' && item.status !== 'queued') return false;
-      if (filter === 'done' && item.status !== 'done' && item.status !== 'skipped') return false;
-      if (
-        filter === 'issues' &&
-        item.status !== 'warning' &&
-        item.status !== 'failed' &&
-        item.status !== 'cancelled'
-      ) {
-        return false;
-      }
-      if (q && !item.fileName.toLowerCase().includes(q) && !item.relativeDir.toLowerCase().includes(q)) {
-        return false;
-      }
-      return true;
-    });
-  }, [sortedItems, filter, searchQuery]);
+  const filteredItems = useMemo(
+    () => filterQueueItems(sortedItems, filter, searchQuery),
+    [sortedItems, filter, searchQuery]
+  );
 
   const defaultMinTableWidth =
     SELECT_COLUMN_WIDTH +
@@ -1455,7 +1444,7 @@ export default function App() {
             <span>{formatDurationHuman(stats.totalDur)} audio</span>
           </div>
 
-          {!config.transcribeEnabled || config.workflowMode === 'export-ttrim' ? (
+          {!config.transcribeEnabled ? (
             <div className="telemetry-pill pill-kept">
               <CheckCircle2 size={13} />
               <span>100% Offline ($0.00)</span>
@@ -1506,64 +1495,8 @@ export default function App() {
       <div className="main-grid">
         {/* Left Configuration Sidebar */}
         <aside className="sidebar">
-          {/* Workflow Mode */}
-          <section className="panel-card">
-            <div className="card-heading">
-              <span>Workflow Mode</span>
-              <span className="card-sub">Pipeline</span>
-            </div>
-            <div className="workflow-list">
-              {(
-                [
-                  {
-                    id: 'trim-export',
-                    title: '1. Trim & Export',
-                    desc: 'Silero VAD (+ optional STT & fillers) → audio + subtitles.',
-                  },
-                  {
-                    id: 'prep-ttrim',
-                    title: '2. Prep .ttrim Projects Only',
-                    desc: 'Pre-compute VAD, waveform & transcript for manual review.',
-                  },
-                  {
-                    id: 'export-ttrim',
-                    title: '3. Batch Export .ttrim Files',
-                    desc: 'Render existing .ttrim projects with their saved edits.',
-                  },
-                ] as Array<{ id: BatchWorkflowMode; title: string; desc: string }>
-              ).map((wf) => {
-                const active = config.workflowMode === wf.id;
-                return (
-                  <button
-                    key={wf.id}
-                    type="button"
-                    disabled={snapshot.running}
-                    className={`workflow-btn ${active ? 'active' : ''}`}
-                    onClick={() => {
-                      if (config.workflowMode === wf.id) return;
-                      setConfig((prev) => ({ ...prev, workflowMode: wf.id }));
-                      if (stats.doneCount + stats.skippedCount + stats.warnCount > 0) {
-                        showToast(
-                          `Switched to ${wf.title.replace(/^\d+\.\s*/, '')} — click Re-run Batch or Reset Queue to process completed files.`
-                        );
-                      }
-                    }}
-                  >
-                    <div className="wf-title">
-                      <span>{wf.title}</span>
-                      {active && <span className="wf-dot" />}
-                    </div>
-                    <div className="wf-desc">{wf.desc}</div>
-                  </button>
-                );
-              })}
-            </div>
-          </section>
-
           {/* Silero VAD Configuration */}
-          <section
-            className={`panel-card ${config.workflowMode === 'export-ttrim' ? 'card-dimmed' : ''}`}
-          >
+          <section className="panel-card">
             <div className="card-heading">
               <span>Silero VAD v5 (Local)</span>
               <span className="badge badge-kept">Offline</span>
@@ -1575,7 +1508,7 @@ export default function App() {
                 <select
                   className="select"
                   style={{ flex: 1 }}
-                  disabled={snapshot.running || config.workflowMode === 'export-ttrim'}
+                  disabled={snapshot.running}
                   value={config.vadPresetId}
                   onChange={(e) => handlePresetChange(e.target.value)}
                 >
@@ -1730,9 +1663,7 @@ export default function App() {
           </section>
 
           {/* OpenRouter Transcription */}
-          <section
-            className={`panel-card ${config.workflowMode === 'export-ttrim' ? 'card-dimmed' : ''}`}
-          >
+          <section className="panel-card">
             <div className="card-heading">
               <span>OpenRouter STT</span>
               <label
@@ -1741,7 +1672,7 @@ export default function App() {
               >
                 <input
                   type="checkbox"
-                  disabled={snapshot.running || config.workflowMode === 'export-ttrim'}
+                  disabled={snapshot.running}
                   checked={config.transcribeEnabled}
                   onChange={(e) =>
                     setConfig((prev) => ({ ...prev, transcribeEnabled: e.target.checked }))
@@ -1751,21 +1682,21 @@ export default function App() {
               </label>
             </div>
 
-            {!config.transcribeEnabled && config.workflowMode !== 'export-ttrim' && (
+            {!config.transcribeEnabled && (
               <div className="check-sub" style={{ marginTop: -4 }}>
                 Auto-transcribe is off for Run Batch; model &amp; filler options below still apply to{' '}
-                <strong>Transcribe All</strong>.
+                <strong>Transcribe</strong>.
               </div>
             )}
 
-            <div className={config.workflowMode === 'export-ttrim' ? 'block-disabled' : ''}>
+            <div>
               <div className="form-field">
                 <label className="form-label">
                   STT Model {modelsLoading ? '(loading...)' : ''}
                 </label>
                 <select
                   className="select"
-                  disabled={snapshot.running || config.workflowMode === 'export-ttrim'}
+                  disabled={snapshot.running}
                   value={config.transcribeOptions.model}
                   onChange={(e) =>
                     setConfig((prev) => ({
@@ -1790,7 +1721,7 @@ export default function App() {
                   <label className="form-label">Language</label>
                   <select
                     className="select"
-                    disabled={snapshot.running || config.workflowMode === 'export-ttrim'}
+                    disabled={snapshot.running}
                     value={
                       customLangMode ||
                       (config.transcribeOptions.language &&
@@ -1826,7 +1757,7 @@ export default function App() {
                 <label className="check-row compact" style={{ alignSelf: 'end', height: 30 }}>
                   <input
                     type="checkbox"
-                    disabled={snapshot.running || config.workflowMode === 'export-ttrim'}
+                    disabled={snapshot.running}
                     checked={config.transcribeOptions.diarize}
                     onChange={(e) =>
                       setConfig((prev) => ({
@@ -1848,7 +1779,7 @@ export default function App() {
                   <input
                     className="input mono"
                     placeholder="ISO-639-1 code (e.g. ru, uk, ar, pl)"
-                    disabled={snapshot.running || config.workflowMode === 'export-ttrim'}
+                    disabled={snapshot.running}
                     value={
                       config.transcribeOptions.language === 'auto'
                         ? ''
@@ -1872,7 +1803,7 @@ export default function App() {
                   <label style={{ display: 'flex', alignItems: 'flex-start', gap: 8, cursor: 'pointer', flex: 1 }}>
                     <input
                       type="checkbox"
-                      disabled={snapshot.running || config.workflowMode === 'export-ttrim'}
+                      disabled={snapshot.running}
                       checked={config.autoCutFillers}
                       onChange={(e) =>
                         setConfig((prev) => ({ ...prev, autoCutFillers: e.target.checked }))
@@ -1890,7 +1821,7 @@ export default function App() {
                     type="button"
                     className="btn btn-sm btn-ghost"
                     style={{ height: 22, padding: '0 6px', fontSize: 11 }}
-                    disabled={snapshot.running || config.workflowMode === 'export-ttrim'}
+                    disabled={snapshot.running}
                     onClick={() => {
                       if (!editingProjectFillers) {
                         setProjectFillerInput(config.fillerWords.join(', '));
@@ -1943,11 +1874,9 @@ export default function App() {
               <span>Output & Execution</span>
             </div>
 
-            {config.workflowMode !== 'prep-ttrim' && (
-              <>
-                <div className="two-col">
-                  <div className="form-field">
-                    <label className="form-label">Audio Format</label>
+            <div className="two-col">
+              <div className="form-field">
+                <label className="form-label">Audio Format</label>
                     <select
                       className="select"
                       disabled={snapshot.running}
@@ -2038,19 +1967,17 @@ export default function App() {
                   )}
                 </div>
 
-                <label className="check-row compact">
-                  <input
-                    type="checkbox"
-                    disabled={snapshot.running}
-                    checked={config.alsoSaveTtrim}
-                    onChange={(e) =>
-                      setConfig((prev) => ({ ...prev, alsoSaveTtrim: e.target.checked }))
-                    }
-                  />
-                  <span>Also save companion .ttrim project per file</span>
-                </label>
-              </>
-            )}
+            <label className="check-row compact">
+              <input
+                type="checkbox"
+                disabled={snapshot.running}
+                checked={config.alsoSaveTtrim}
+                onChange={(e) =>
+                  setConfig((prev) => ({ ...prev, alsoSaveTtrim: e.target.checked }))
+                }
+              />
+              <span>Also save companion .ttrim project per file</span>
+            </label>
 
             <div className="divider" />
 
@@ -2076,7 +2003,7 @@ export default function App() {
                 <label className="form-label">Naming Pattern</label>
                 <input
                   className="input mono"
-                  disabled={snapshot.running || config.workflowMode === 'prep-ttrim'}
+                  disabled={snapshot.running}
                   value={config.namingPattern}
                   onChange={(e) =>
                     setConfig((prev) => ({ ...prev, namingPattern: e.target.value }))
@@ -2199,19 +2126,17 @@ export default function App() {
                   }
                   onClick={handleTranscribeAll}
                   title={
-                    `Transcribe ${stats.untranscribedSelectedCount} checked file(s) via ${stats.selectedModel?.name ?? config.transcribeOptions.model}` +
-                    (stats.transcribeAllEstCost !== null
-                      ? ` (~$${stats.transcribeAllEstCost.toFixed(2)} est.)`
-                      : '') +
-                    ' without exporting audio yet'
+                    stats.untranscribedSelectedCount === 0 && stats.selectedCount > 0
+                      ? 'All checked files already have transcripts cached'
+                      : `Transcribe ${stats.untranscribedSelectedCount} checked file(s) via ${stats.selectedModel?.name ?? config.transcribeOptions.model}` +
+                        (stats.transcribeAllEstCost !== null
+                          ? ` (~$${stats.transcribeAllEstCost.toFixed(2)} est.)`
+                          : '') +
+                        ' without exporting audio yet'
                   }
                 >
                   <Sparkles size={14} />
-                  <span>
-                    {stats.untranscribedSelectedCount > 0
-                      ? `Transcribe All (${stats.untranscribedSelectedCount})`
-                      : 'All Transcribed'}
-                  </span>
+                  <span>{`Transcribe (${stats.untranscribedSelectedCount})`}</span>
                 </button>
 
                 <button
@@ -2424,7 +2349,7 @@ export default function App() {
                 <input
                   className="input search-input"
                   type="search"
-                  placeholder="Filter filename..."
+                  placeholder="Filter name or contents..."
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
                 />
@@ -2803,6 +2728,26 @@ export default function App() {
                                 ? ` · ${item.manualOverrideCount} edit${item.manualOverrideCount === 1 ? '' : 's'}`
                                 : ''}
                             </div>
+                            {searchQuery.trim() &&
+                              (() => {
+                                const snippet = extractContentMatchSnippet(
+                                  item.transcriptText,
+                                  searchQuery
+                                );
+                                if (!snippet) return null;
+                                return (
+                                  <div
+                                    className="file-cell-snippet"
+                                    title={`${snippet.hasLeadingEllipsis ? '…' : ''}${snippet.before}${snippet.match}${snippet.after}${snippet.hasTrailingEllipsis ? '…' : ''}`}
+                                  >
+                                    {snippet.hasLeadingEllipsis ? '…' : ''}
+                                    {snippet.before}
+                                    <mark className="queue-match-mark">{snippet.match}</mark>
+                                    {snippet.after}
+                                    {snippet.hasTrailingEllipsis ? '…' : ''}
+                                  </div>
+                                );
+                              })()}
                           </td>
                           <td className="mono nowrap cell-clip">
                             {item.trimmedDurationSec !== null ? (

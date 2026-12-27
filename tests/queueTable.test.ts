@@ -2,6 +2,9 @@ import { describe, expect, it } from 'vitest';
 import {
   clampColumnWidth,
   DEFAULT_QUEUE_COLUMN_WIDTHS,
+  extractContentMatchSnippet,
+  filterQueueItems,
+  matchesQueueSearch,
   MAX_QUEUE_COLUMN_WIDTHS,
   MIN_QUEUE_COLUMN_WIDTHS,
   nextSortState,
@@ -9,7 +12,8 @@ import {
   sanitizeSortState,
   sortQueueItems,
 } from '../src/shared/queueTable';
-import { BatchFileItem } from '../src/shared/types';
+import { extractTranscriptSearchText } from '../src/main/batchRunner';
+import { BatchFileItem, TranscriptData } from '../src/shared/types';
 
 function makeItem(overrides: Partial<BatchFileItem> & { id: string }): BatchFileItem {
   return {
@@ -39,6 +43,7 @@ function makeItem(overrides: Partial<BatchFileItem> & { id: string }): BatchFile
     manualOverrideCount: overrides.manualOverrideCount ?? 0,
     wordEditCount: overrides.wordEditCount ?? 0,
     hasTranscript: overrides.hasTranscript ?? false,
+    transcriptText: overrides.transcriptText,
     edited: overrides.edited ?? false,
     projectPath: overrides.projectPath ?? null,
   };
@@ -160,5 +165,78 @@ describe('column width and sort state sanitization', () => {
       field: 'duration',
       direction: 'desc',
     });
+  });
+});
+
+describe('queue filtering by file name and contents', () => {
+  const items: BatchFileItem[] = [
+    makeItem({
+      id: '1',
+      fileName: '2026.09.15 Del Paso Blvd.m4a',
+      relativeDir: 'Inbox',
+      status: 'queued',
+      hasTranscript: true,
+      transcriptText: 'Walking down the road thinking about resonance and entropy.',
+    }),
+    makeItem({
+      id: '2',
+      fileName: '2026.12.12 Self-contradiction.m4a',
+      relativeDir: 'Archive',
+      status: 'done',
+      hasTranscript: true,
+      transcriptText: 'Where the dark place gets its mass and how ideas connect.',
+    }),
+    makeItem({
+      id: '3',
+      fileName: '2026.12.18 Dark Place Notes.m4a',
+      relativeDir: 'Inbox',
+      status: 'queued',
+      hasTranscript: false,
+    }),
+  ];
+
+  it('always filters by both filename/folder and transcript contents', () => {
+    expect(filterQueueItems(items, 'all', 'dark place').map((i) => i.id)).toEqual(['2', '3']);
+    expect(filterQueueItems(items, 'all', 'archive').map((i) => i.id)).toEqual(['2']);
+    expect(filterQueueItems(items, 'all', 'resonance   and').map((i) => i.id)).toEqual(['1']);
+    expect(filterQueueItems(items, 'done', 'dark place').map((i) => i.id)).toEqual(['2']);
+  });
+
+  it('matches all items when query is blank', () => {
+    expect(matchesQueueSearch(items[2], '   ')).toBe(true);
+    expect(filterQueueItems(items, 'all', '')).toHaveLength(3);
+  });
+
+  it('extracts a clean snippet around a transcript content match', () => {
+    const snippet = extractContentMatchSnippet(items[1].transcriptText, 'dark place', 12);
+    expect(snippet).not.toBeNull();
+    expect(snippet!.match).toBe('dark place');
+    expect(snippet!.before).toContain('the ');
+    expect(snippet!.after).toContain(' gets');
+    expect(extractContentMatchSnippet(undefined, 'dark')).toBeNull();
+    expect(extractContentMatchSnippet(items[0].transcriptText, 'nonexistent')).toBeNull();
+  });
+
+  it('extracts searchable text from transcript words with edits and falls back to segments', () => {
+    const tx: TranscriptData = {
+      model: 'test',
+      diarized: false,
+      estimatedWordTimings: false,
+      createdAt: '2026-01-01T00:00:00Z',
+      words: [
+        { id: 'w1', text: 'Hello', start: 0, end: 0.5 },
+        { id: 'w2', text: 'wurld', editedText: 'world', start: 0.5, end: 1.0 },
+      ],
+      segments: [],
+    };
+    expect(extractTranscriptSearchText(tx)).toBe('Hello world');
+    expect(extractTranscriptSearchText(tx, { w2: 'universe' })).toBe('Hello universe');
+
+    const segOnly: TranscriptData = {
+      ...tx,
+      words: [],
+      segments: [{ id: 's1', start: 0, end: 2, text: 'Fallback segment text' }],
+    };
+    expect(extractTranscriptSearchText(segOnly)).toBe('Fallback segment text');
   });
 });

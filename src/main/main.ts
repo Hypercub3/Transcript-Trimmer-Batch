@@ -170,7 +170,7 @@ function buildAppMenu(): void {
       label: 'Batch',
       submenu: [
         { label: 'Start / Resume Batch', accelerator: 'CmdOrCtrl+Enter', click: () => sendMenuAction('run-batch') },
-        { label: 'Transcribe All Selected', click: () => sendMenuAction('transcribe-all') },
+        { label: 'Transcribe Selected', click: () => sendMenuAction('transcribe-all') },
         { label: 'Show CLI Equivalent...', accelerator: 'CmdOrCtrl+Shift+C', click: () => sendMenuAction('show-cli') },
       ],
     },

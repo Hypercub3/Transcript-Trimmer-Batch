@@ -257,6 +257,7 @@ export interface BatchFileItem {
   manualOverrideCount: number;
   wordEditCount: number;
   hasTranscript: boolean;
+  transcriptText?: string;
   edited: boolean;
   projectPath: string | null;
 }

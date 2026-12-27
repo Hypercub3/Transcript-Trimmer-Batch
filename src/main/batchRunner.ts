@@ -115,6 +115,29 @@ function extractWordEdits(transcript: TranscriptData | null): Record<string, str
   return edits;
 }
 
+export function extractTranscriptSearchText(
+  transcript: TranscriptData | null,
+  wordEdits?: Record<string, string>
+): string {
+  if (!transcript) return '';
+  if (transcript.words.length > 0) {
+    return transcript.words
+      .map((w) => {
+        const edited = wordEdits?.[w.id];
+        return (edited !== undefined ? edited : (w.editedText ?? w.text)).trim();
+      })
+      .filter(Boolean)
+      .join(' ');
+  }
+  if (transcript.segments.length > 0) {
+    return transcript.segments
+      .map((s) => s.text.trim())
+      .filter(Boolean)
+      .join(' ');
+  }
+  return '';
+}
+
 function collectFilesRecursive(
   rootDir: string,
   currentDir: string,
@@ -211,6 +234,7 @@ export async function scanInputPathsWithStates(
       let manualOverrideCount = 0;
       let wordEditCount = 0;
       let hasTranscript = false;
+      let transcriptText: string | undefined;
       let cachedVad = false;
       let trimmedDurationSec: number | null = null;
       let keptSegmentCount: number | null = null;
@@ -235,6 +259,7 @@ export async function scanInputPathsWithStates(
           manualOverrideCount = manualOverrides.length;
           wordEditCount = Object.keys(wordEdits).length;
           hasTranscript = Boolean(proj.transcript && proj.transcript.words.length > 0);
+          transcriptText = extractTranscriptSearchText(proj.transcript, wordEdits) || undefined;
           cachedVad = Boolean(proj.vadAnalysis);
 
           // Hydrate work state & cut-map preview immediately so .ttrim isn't decompressed twice
@@ -315,6 +340,7 @@ export async function scanInputPathsWithStates(
         manualOverrideCount,
         wordEditCount,
         hasTranscript,
+        transcriptText,
         edited: false,
         projectPath: d.isProject ? d.filePath : null,
       };
@@ -387,7 +413,7 @@ export class BatchRunner {
       };
     }
 
-    const items = this.items.map((item) => ({
+    const items = this.items.map(({ transcriptText: _transcriptText, ...item }) => ({
       ...item,
       // Never persist transient "running" state across restarts
       status: item.status === 'running' ? ('queued' as const) : item.status,
@@ -430,8 +456,15 @@ export class BatchRunner {
       const exists = Boolean(rawItem.filePath && fs.existsSync(rawItem.filePath));
       if (!exists) missingCount++;
 
+      const savedState = data.workStates?.[rawItem.id];
+      const restoredTranscriptText =
+        extractTranscriptSearchText(savedState?.transcript ?? null, savedState?.wordEdits) ||
+        rawItem.transcriptText ||
+        undefined;
+
       const item: BatchFileItem = {
         ...rawItem,
+        transcriptText: restoredTranscriptText,
         outputs: Array.isArray(rawItem.outputs) ? [...rawItem.outputs] : [],
         customVadConfig: rawItem.customVadConfig ? { ...rawItem.customVadConfig } : null,
         status: !exists
@@ -450,7 +483,6 @@ export class BatchRunner {
 
       restoredItems.push(item);
 
-      const savedState = data.workStates?.[rawItem.id];
       if (savedState) {
         this.workStates.set(rawItem.id, {
           ...savedState,
@@ -705,6 +737,8 @@ export class BatchRunner {
     item.cachedVad = true;
     item.cachedTranscript = Boolean(state.transcript && state.transcript.words.length > 0);
     item.hasTranscript = item.cachedTranscript;
+    item.transcriptText =
+      extractTranscriptSearchText(state.transcript, state.wordEdits) || undefined;
     this.emit();
 
     onProgress?.(100, 'Editor ready.');
@@ -791,6 +825,8 @@ export class BatchRunner {
     item.cachedVad = Boolean(nextState.vad);
     item.cachedTranscript = Boolean(nextState.transcript && nextState.transcript.words.length > 0);
     item.hasTranscript = item.cachedTranscript;
+    item.transcriptText =
+      extractTranscriptSearchText(nextState.transcript, nextState.wordEdits) || undefined;
     item.hasCustomVad = nextState.hasCustomVad;
     item.customVadConfig = nextState.customVadConfig ? { ...nextState.customVadConfig } : null;
     item.manualOverrideCount = nextState.manualOverrides.length;
@@ -1271,6 +1307,7 @@ export class BatchRunner {
     item.cachedVad = true;
     item.cachedTranscript = transcript.words.length > 0;
     item.hasTranscript = item.cachedTranscript;
+    item.transcriptText = extractTranscriptSearchText(transcript) || undefined;
     item.manualOverrideCount = manualOverrides.length;
     item.fillersCutCount = fillersCutCount;
     item.keptSegmentCount = kept.length;
@@ -1509,6 +1546,8 @@ export class BatchRunner {
       this.workStates.set(item.id, state);
       item.cachedTranscript = true;
       item.hasTranscript = true;
+      item.transcriptText =
+        extractTranscriptSearchText(transcript, state.wordEdits) || undefined;
       this.emit();
     }
 

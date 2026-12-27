@@ -1,5 +1,15 @@
 import { BatchFileItem, BatchItemStatus } from './types';
 
+export type QueueFilterTab = 'all' | 'active' | 'done' | 'issues';
+
+export interface ContentMatchSnippet {
+  before: string;
+  match: string;
+  after: string;
+  hasLeadingEllipsis: boolean;
+  hasTrailingEllipsis: boolean;
+}
+
 export type QueueSortField = 'fileName' | 'duration' | 'progress' | 'status';
 export type SortDirection = 'asc' | 'desc';
 
@@ -171,4 +181,89 @@ export function sanitizeSortState(raw: unknown): QueueSortState | null {
     };
   }
   return null;
+}
+
+function normalizeSearchText(text: string): string {
+  return text.trim().replace(/\s+/g, ' ');
+}
+
+export function matchesQueueSearch(
+  item: Pick<BatchFileItem, 'fileName' | 'relativeDir' | 'transcriptText'>,
+  query: string
+): boolean {
+  const normalizedQuery = normalizeSearchText(query).toLowerCase();
+  if (!normalizedQuery) return true;
+
+  if (
+    item.fileName.toLowerCase().includes(normalizedQuery) ||
+    item.relativeDir.toLowerCase().includes(normalizedQuery)
+  ) {
+    return true;
+  }
+
+  if (item.transcriptText) {
+    return normalizeSearchText(item.transcriptText).toLowerCase().includes(normalizedQuery);
+  }
+
+  return false;
+}
+
+export function filterQueueItems(
+  items: readonly BatchFileItem[],
+  tab: QueueFilterTab,
+  query: string
+): BatchFileItem[] {
+  return items.filter((item) => {
+    if (tab === 'active' && item.status !== 'running' && item.status !== 'queued') return false;
+    if (tab === 'done' && item.status !== 'done' && item.status !== 'skipped') return false;
+    if (
+      tab === 'issues' &&
+      item.status !== 'warning' &&
+      item.status !== 'failed' &&
+      item.status !== 'cancelled'
+    ) {
+      return false;
+    }
+    return matchesQueueSearch(item, query);
+  });
+}
+
+export function extractContentMatchSnippet(
+  transcriptText: string | undefined,
+  query: string,
+  contextChars = 34
+): ContentMatchSnippet | null {
+  if (!transcriptText) return null;
+  const cleanText = normalizeSearchText(transcriptText);
+  const cleanQuery = normalizeSearchText(query);
+  if (!cleanText || !cleanQuery) return null;
+
+  const matchIdx = cleanText.toLowerCase().indexOf(cleanQuery.toLowerCase());
+  if (matchIdx === -1) return null;
+
+  const matchEnd = matchIdx + cleanQuery.length;
+  let snippetStart = Math.max(0, matchIdx - contextChars);
+  let snippetEnd = Math.min(cleanText.length, matchEnd + contextChars);
+
+  if (snippetStart > 0) {
+    const spaceIdx = cleanText.indexOf(' ', snippetStart);
+    if (spaceIdx !== -1 && spaceIdx < matchIdx) {
+      snippetStart = spaceIdx + 1;
+    }
+  }
+
+  if (snippetEnd < cleanText.length) {
+    const spaceIdx = cleanText.lastIndexOf(' ', snippetEnd);
+    if (spaceIdx > matchEnd) {
+      snippetEnd = spaceIdx;
+    }
+  }
+
+  return {
+    before: cleanText.slice(snippetStart, matchIdx),
+    match: cleanText.slice(matchIdx, matchEnd),
+    after: cleanText.slice(matchEnd, snippetEnd),
+    hasLeadingEllipsis: snippetStart > 0,
+    hasTrailingEllipsis: snippetEnd < cleanText.length,
+  };
 }
