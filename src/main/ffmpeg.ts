@@ -436,6 +436,219 @@ export async function sliceAudioChunkForStt(
   });
 }
 
+function runFfmpegSimple(
+  ffmpeg: string,
+  args: string[],
+  errorLabel: string,
+  signal?: AbortSignal
+): Promise<void> {
+  if (signal?.aborted) return Promise.reject(createAbortError());
+
+  return new Promise<void>((resolve, reject) => {
+    const child = spawn(ffmpeg, args, { stdio: ['ignore', 'ignore', 'pipe'] });
+    let stderr = '';
+    let settled = false;
+
+    const finish = (err?: Error) => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener('abort', onAbort);
+      if (err) reject(err);
+      else resolve();
+    };
+
+    const onAbort = () => {
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+      finish(createAbortError());
+    };
+
+    signal?.addEventListener('abort', onAbort, { once: true });
+    child.stderr.on('data', (d: Buffer) => {
+      stderr += d.toString();
+    });
+    child.on('error', (err) => finish(err));
+    child.on('close', (code) => {
+      if (code !== 0) {
+        finish(new Error(`${errorLabel} (code ${code}): ${stderr.slice(-800).trim()}`));
+      } else {
+        finish();
+      }
+    });
+  });
+}
+
+function buildSttTrimFilterScript(
+  segments: TimeInterval[],
+  gapSec: number,
+  padLast: boolean
+): string {
+  const lines: string[] = [];
+  for (let i = 0; i < segments.length; i++) {
+    const iv = segments[i];
+    const padFilter =
+      gapSec > 0.001 && (padLast || i < segments.length - 1)
+        ? `,apad=pad_dur=${gapSec.toFixed(4)}`
+        : '';
+    lines.push(
+      `[0:a]atrim=start=${iv.start.toFixed(4)}:end=${iv.end.toFixed(4)},asetpts=PTS-STARTPTS,aresample=16000,aformat=sample_fmts=fltp:channel_layouts=mono${padFilter}[s${i}]`
+    );
+  }
+  const inputs = segments.map((_, i) => `[s${i}]`).join('');
+  lines.push(`${inputs}concat=n=${segments.length}:v=0:a=1[outa]`);
+  return lines.join(';\n');
+}
+
+/**
+ * Render only the kept speech intervals for a single STT chunk (16 kHz mono MP3),
+ * inserting a fixed synthetic silence spacer (`gapSec`) between stitched segments so
+ * STT models do not glue adjacent words together across hard cuts.
+ */
+export async function sliceTrimmedAudioChunkForStt(
+  inputPath: string,
+  segments: TimeInterval[],
+  gapSec: number,
+  outPath: string,
+  signal?: AbortSignal
+): Promise<void> {
+  if (segments.length === 0) {
+    throw new Error('No kept audio segments provided for STT chunk.');
+  }
+  if (segments.length === 1) {
+    await sliceAudioChunkForStt(inputPath, segments[0].start, segments[0].end, outPath, signal);
+    return;
+  }
+
+  const ffmpeg = getFfmpegPath();
+  if (!ffmpeg) throw new Error('ffmpeg not found.');
+  if (signal?.aborted) throw createAbortError();
+
+  const filterFlag = await getFilterComplexFileFlag(ffmpeg);
+  const tempDir = fs.mkdtempSync(path.join(path.dirname(outPath), 'stt-trim-'));
+
+  try {
+    const BATCH_SIZE = 65;
+
+    if (segments.length <= BATCH_SIZE) {
+      const scriptPath = path.join(tempDir, 'filter.txt');
+      await fs.promises.writeFile(
+        scriptPath,
+        buildSttTrimFilterScript(segments, gapSec, false),
+        'utf8'
+      );
+      await runFfmpegSimple(
+        ffmpeg,
+        [
+          '-y',
+          '-v',
+          'error',
+          '-i',
+          inputPath,
+          filterFlag,
+          scriptPath,
+          '-map',
+          '[outa]',
+          '-vn',
+          '-ac',
+          '1',
+          '-ar',
+          '16000',
+          '-c:a',
+          'libmp3lame',
+          '-b:a',
+          '64k',
+          outPath,
+        ],
+        'FFmpeg trimmed STT chunk slice failed',
+        signal
+      );
+    } else {
+      const batchFiles: string[] = [];
+      const batchCount = Math.ceil(segments.length / BATCH_SIZE);
+
+      for (let b = 0; b < batchCount; b++) {
+        if (signal?.aborted) throw createAbortError();
+        const slice = segments.slice(b * BATCH_SIZE, (b + 1) * BATCH_SIZE);
+        const scriptPath = path.join(tempDir, `filter-${b}.txt`);
+        const batchWav = path.join(tempDir, `batch-${b}.wav`);
+        await fs.promises.writeFile(
+          scriptPath,
+          buildSttTrimFilterScript(slice, gapSec, b < batchCount - 1),
+          'utf8'
+        );
+        await runFfmpegSimple(
+          ffmpeg,
+          [
+            '-y',
+            '-v',
+            'error',
+            '-i',
+            inputPath,
+            filterFlag,
+            scriptPath,
+            '-map',
+            '[outa]',
+            '-vn',
+            '-ac',
+            '1',
+            '-ar',
+            '16000',
+            '-c:a',
+            'pcm_s16le',
+            batchWav,
+          ],
+          `FFmpeg trimmed STT batch ${b + 1}/${batchCount} failed`,
+          signal
+        );
+        batchFiles.push(batchWav);
+      }
+
+      const joinScriptPath = path.join(tempDir, 'join.txt');
+      const joinInputs = batchFiles.map((_, idx) => `[${idx}:a]`).join('');
+      await fs.promises.writeFile(
+        joinScriptPath,
+        `${joinInputs}concat=n=${batchFiles.length}:v=0:a=1[outa]`,
+        'utf8'
+      );
+
+      await runFfmpegSimple(
+        ffmpeg,
+        [
+          '-y',
+          '-v',
+          'error',
+          ...batchFiles.flatMap((f) => ['-i', f]),
+          filterFlag,
+          joinScriptPath,
+          '-map',
+          '[outa]',
+          '-vn',
+          '-ac',
+          '1',
+          '-ar',
+          '16000',
+          '-c:a',
+          'libmp3lame',
+          '-b:a',
+          '64k',
+          outPath,
+        ],
+        'FFmpeg trimmed STT chunk join failed',
+        signal
+      );
+    }
+  } finally {
+    try {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    } catch {
+      // ignore
+    }
+  }
+}
+
 function codecArgsForFormat(format: AudioExportFormat, bitrateKbps?: number): string[] {
   const br = `${bitrateKbps || 192}k`;
   switch (format) {

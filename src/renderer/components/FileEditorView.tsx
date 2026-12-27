@@ -558,11 +558,15 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
     });
 
     try {
+      const sttKeptIntervals = transcribeOptions.trimSilenceBeforeTranscribe
+        ? computeEffectiveKeptIntervals(duration, session.vad, vadConfig, manualOverrides, [])
+        : undefined;
       const result = await window.batchApi.transcribeInEditor({
         filePath: session.sourceFilePath,
         duration,
         vad: session.vad,
         options: transcribeOptions,
+        keptIntervals: sttKeptIntervals,
       });
       setTranscript(result);
       setWordEdits({});
@@ -588,6 +592,8 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
     session.sourceFilePath,
     session.vad,
     duration,
+    vadConfig,
+    manualOverrides,
     transcribeOptions,
     onPersistState,
     buildSavePatch,

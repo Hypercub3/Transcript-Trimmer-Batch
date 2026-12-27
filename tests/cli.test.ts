@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { parseBatchCliArgs } from '../src/main/cli';
+import { buildCliCommandPreview } from '../src/shared/timelineEngine';
 
 describe('parseBatchCliArgs', () => {
   it('parses full batch flags accurately', () => {
@@ -109,5 +110,18 @@ describe('parseBatchCliArgs', () => {
     expect(parsed.config.vadConfig.crossfadeMs).toBe(25);
     expect(parsed.config.autoCutFillers).toBe(false);
     expect(parsed.config.fillerWords).toEqual(['um', 'uh', 'you know']);
+  });
+
+  it('parses --trim-before-transcribe and emits it in CLI preview', () => {
+    const parsed = parseBatchCliArgs([
+      '--batch',
+      '--input',
+      'C:\\Audio',
+      '--transcribe',
+      '--trim-before-transcribe',
+    ]);
+    expect(parsed.config.transcribeOptions.trimSilenceBeforeTranscribe).toBe(true);
+    const preview = buildCliCommandPreview(parsed.config, 'C:\\Audio');
+    expect(preview).toContain('--trim-before-transcribe');
   });
 });

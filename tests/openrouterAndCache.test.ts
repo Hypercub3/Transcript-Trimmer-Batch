@@ -2,7 +2,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { getCacheDir, prunePlaybackCache } from '../src/main/ffmpeg';
-import { planAudioChunks } from '../src/main/openrouter';
+import {
+  planAudioChunks,
+  planTrimmedAudioChunks,
+  remapTrimmedChunkTranscript,
+  STT_STITCH_GAP_SEC,
+} from '../src/main/openrouter';
 import { VadAnalysisData } from '../src/shared/types';
 
 describe('planAudioChunks (VAD-guided silence splitting)', () => {
@@ -32,6 +37,72 @@ describe('planAudioChunks (VAD-guided silence splitting)', () => {
     expect(chunks[0].end).toBeLessThanOrEqual(386);
     expect(chunks[1].start).toBe(chunks[0].end);
     expect(chunks[1].end).toBe(totalDuration);
+  });
+});
+
+describe('planTrimmedAudioChunks & remapTrimmedChunkTranscript', () => {
+  it('packs kept intervals with fixed silence spacers and splits across chunk boundaries', () => {
+    const kept = [
+      { start: 10, end: 15 },
+      { start: 30, end: 40 },
+      { start: 100, end: 112 },
+    ];
+    const plans = planTrimmedAudioChunks(kept, 150, null, 20, 5, 0.25);
+    // Chunk 0: [10..15] (5s) + 0.25s + [30..40] (10s) = 15.25s (adding 0.25 + 12 = 27.5 > 20)
+    // Chunk 1: [100..112] (12s)
+    expect(plans.length).toBe(2);
+    expect(plans[0].chunkDuration).toBeCloseTo(15.25, 3);
+    expect(plans[0].segments).toEqual([
+      { sourceStart: 10, sourceEnd: 15, chunkStart: 0, chunkEnd: 5 },
+      { sourceStart: 30, sourceEnd: 40, chunkStart: 5.25, chunkEnd: 15.25 },
+    ]);
+    expect(plans[1].chunkDuration).toBeCloseTo(12, 3);
+    expect(plans[1].segments).toEqual([
+      { sourceStart: 100, sourceEnd: 112, chunkStart: 0, chunkEnd: 12 },
+    ]);
+  });
+
+  it('remaps word and segment timestamps back to the original source timeline', () => {
+    const plans = planTrimmedAudioChunks(
+      [
+        { start: 10, end: 15 },
+        { start: 30, end: 40 },
+      ],
+      60,
+      null,
+      360,
+      45,
+      STT_STITCH_GAP_SEC
+    );
+    expect(plans.length).toBe(1);
+    const segments = plans[0].segments;
+
+    const remapped = remapTrimmedChunkTranscript(
+      {
+        words: [
+          // Inside first segment [0..5] -> [10..15]
+          { id: 'w1', text: 'hello', start: 1.0, end: 1.8 },
+          // Slightly bleeding into the synthetic 0.25s spacer at the end of segment 0
+          { id: 'w2', text: 'world', start: 4.6, end: 5.1 },
+          // Inside second segment [5.25..15.25] -> [30..40]
+          { id: 'w3', text: 'again', start: 6.25, end: 7.0 },
+        ],
+        segments: [
+          // A sentence spanning both kept segments
+          { id: 's1', start: 1.0, end: 7.0, text: 'hello world again' },
+        ],
+        estimatedWordTimings: false,
+      },
+      segments,
+      60
+    );
+
+    expect(remapped.words[0]).toMatchObject({ start: 11.0, end: 11.8 });
+    // Clamped to segment 0 end (15.0) instead of spanning across the 15s->30s cut
+    expect(remapped.words[1].start).toBeCloseTo(14.6, 3);
+    expect(remapped.words[1].end).toBeCloseTo(15.0, 3);
+    expect(remapped.words[2]).toMatchObject({ start: 31.0, end: 31.75 });
+    expect(remapped.segments[0]).toMatchObject({ start: 11.0, end: 31.75 });
   });
 });
 

@@ -10,7 +10,21 @@ import {
   VadAnalysisData,
   WordToken,
 } from '../shared/types';
-import { getCacheDir, sliceAudioChunkForStt } from './ffmpeg';
+import { getCacheDir, sliceAudioChunkForStt, sliceTrimmedAudioChunkForStt } from './ffmpeg';
+
+export const STT_STITCH_GAP_SEC = 0.25;
+
+export interface TrimmedChunkSegment {
+  sourceStart: number;
+  sourceEnd: number;
+  chunkStart: number;
+  chunkEnd: number;
+}
+
+export interface TrimmedAudioChunkPlan {
+  segments: TrimmedChunkSegment[];
+  chunkDuration: number;
+}
 
 const OPENROUTER_BASE = 'https://openrouter.ai/api/v1';
 
@@ -289,6 +303,229 @@ export function planAudioChunks(
   }
 
   return chunks;
+}
+
+function splitLongKeptInterval(
+  iv: TimeInterval,
+  vad: VadAnalysisData | null,
+  targetChunkSec: number,
+  searchRadiusSec: number
+): TimeInterval[] {
+  if (iv.end - iv.start <= targetChunkSec + 60) {
+    return [iv];
+  }
+
+  const out: TimeInterval[] = [];
+  let cursor = iv.start;
+
+  while (cursor < iv.end - 0.1) {
+    const remaining = iv.end - cursor;
+    if (remaining <= targetChunkSec + 60) {
+      out.push({ start: cursor, end: iv.end });
+      break;
+    }
+
+    const idealSplit = cursor + targetChunkSec;
+    let bestSplit = idealSplit;
+
+    if (vad && vad.probabilities.length > 0 && vad.hopSec > 0) {
+      const minT = Math.max(cursor + 60, idealSplit - searchRadiusSec);
+      const maxT = Math.min(iv.end - 30, idealSplit + searchRadiusSec);
+      const minIdx = Math.max(0, Math.floor(minT / vad.hopSec));
+      const maxIdx = Math.min(vad.probabilities.length - 1, Math.floor(maxT / vad.hopSec));
+
+      const halfWin = 3;
+      let bestScore = Number.POSITIVE_INFINITY;
+
+      for (let i = minIdx; i <= maxIdx; i++) {
+        let sum = 0;
+        let count = 0;
+        for (
+          let k = Math.max(0, i - halfWin);
+          k <= Math.min(vad.probabilities.length - 1, i + halfWin);
+          k++
+        ) {
+          sum += vad.probabilities[k];
+          count++;
+        }
+        const avgProb = sum / Math.max(1, count);
+        const distPenalty = (Math.abs(i * vad.hopSec - idealSplit) / searchRadiusSec) * 0.02;
+        const score = avgProb + distPenalty;
+        if (score < bestScore) {
+          bestScore = score;
+          bestSplit = (i + 0.5) * vad.hopSec;
+        }
+      }
+    }
+
+    out.push({ start: cursor, end: bestSplit });
+    cursor = bestSplit;
+  }
+
+  return out;
+}
+
+/**
+ * Pack VAD-kept intervals into compressed STT chunks separated by a fixed synthetic
+ * silence spacer (`gapSec`), recording the exact source<->chunk time mapping for each segment.
+ */
+export function planTrimmedAudioChunks(
+  keptIntervals: TimeInterval[],
+  totalDuration: number,
+  vad: VadAnalysisData | null,
+  targetChunkSec = 360,
+  searchRadiusSec = 45,
+  gapSec = STT_STITCH_GAP_SEC
+): TrimmedAudioChunkPlan[] {
+  const valid = keptIntervals
+    .map((iv) => ({
+      start: Math.max(0, Math.min(totalDuration, iv.start)),
+      end: Math.max(0, Math.min(totalDuration, iv.end)),
+    }))
+    .filter((iv) => iv.end - iv.start > 0.005)
+    .sort((a, b) => a.start - b.start);
+
+  if (valid.length === 0) return [];
+
+  const expanded: TimeInterval[] = [];
+  for (const iv of valid) {
+    expanded.push(...splitLongKeptInterval(iv, vad, targetChunkSec, searchRadiusSec));
+  }
+
+  const chunks: TrimmedAudioChunkPlan[] = [];
+  let currentSegments: TrimmedChunkSegment[] = [];
+  let cursor = 0;
+
+  for (const iv of expanded) {
+    const dur = iv.end - iv.start;
+    const added = currentSegments.length === 0 ? dur : gapSec + dur;
+    if (currentSegments.length > 0 && cursor + added > targetChunkSec) {
+      chunks.push({ segments: currentSegments, chunkDuration: cursor });
+      currentSegments = [];
+      cursor = 0;
+    }
+
+    if (currentSegments.length > 0) {
+      cursor += gapSec;
+    }
+
+    currentSegments.push({
+      sourceStart: iv.start,
+      sourceEnd: iv.end,
+      chunkStart: cursor,
+      chunkEnd: cursor + dur,
+    });
+    cursor += dur;
+  }
+
+  if (currentSegments.length > 0) {
+    chunks.push({ segments: currentSegments, chunkDuration: cursor });
+  }
+
+  return chunks;
+}
+
+export function remapTrimmedPoint(
+  t: number,
+  segments: TrimmedChunkSegment[],
+  edge: 'start' | 'end'
+): number {
+  if (segments.length === 0) return Math.max(0, t);
+  if (t <= segments[0].chunkStart) return segments[0].sourceStart;
+  const last = segments[segments.length - 1];
+  if (t >= last.chunkEnd) return last.sourceEnd;
+
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i];
+    if (t >= seg.chunkStart && t <= seg.chunkEnd) {
+      return seg.sourceStart + (t - seg.chunkStart);
+    }
+    if (i < segments.length - 1 && t > seg.chunkEnd && t < segments[i + 1].chunkStart) {
+      return edge === 'start' ? segments[i + 1].sourceStart : seg.sourceEnd;
+    }
+  }
+  return last.sourceEnd;
+}
+
+export function remapTrimmedSpan(
+  start: number,
+  end: number,
+  segments: TrimmedChunkSegment[],
+  totalDuration: number
+): { start: number; end: number } {
+  if (segments.length === 0) {
+    const s = Math.max(0, Math.min(totalDuration, start));
+    return { start: s, end: Math.max(s + 0.02, Math.min(totalDuration, end)) };
+  }
+
+  const mid = (start + end) / 2;
+  let owner = segments[segments.length - 1];
+
+  if (mid <= segments[0].chunkEnd) {
+    owner = segments[0];
+  } else {
+    for (let i = 0; i < segments.length; i++) {
+      const seg = segments[i];
+      if (mid >= seg.chunkStart && mid <= seg.chunkEnd) {
+        owner = seg;
+        break;
+      }
+      if (i < segments.length - 1 && mid > seg.chunkEnd && mid < segments[i + 1].chunkStart) {
+        const distPrev = mid - seg.chunkEnd;
+        const distNext = segments[i + 1].chunkStart - mid;
+        owner = distPrev <= distNext ? seg : segments[i + 1];
+        break;
+      }
+    }
+  }
+
+  const segDur = owner.sourceEnd - owner.sourceStart;
+  const sOff = Math.max(0, Math.min(segDur, start - owner.chunkStart));
+  const eOff = Math.max(sOff, Math.min(segDur, end - owner.chunkStart));
+  const mappedStart = Number(Math.max(0, Math.min(totalDuration, owner.sourceStart + sOff)).toFixed(3));
+  const mappedEnd = Number(
+    Math.max(mappedStart + 0.02, Math.min(totalDuration, owner.sourceStart + eOff)).toFixed(3)
+  );
+  return { start: mappedStart, end: mappedEnd };
+}
+
+export function remapTrimmedChunkTranscript(
+  chunkTranscript: RawChunkTranscript,
+  segments: TrimmedChunkSegment[],
+  totalDuration: number
+): RawChunkTranscript {
+  const words = chunkTranscript.words.map((w) => {
+    const mapped = remapTrimmedSpan(w.start, w.end, segments, totalDuration);
+    return {
+      ...w,
+      start: mapped.start,
+      end: mapped.end,
+    };
+  });
+
+  const remappedSegments = chunkTranscript.segments.map((seg) => {
+    const s = remapTrimmedPoint(seg.start, segments, 'start');
+    const e = remapTrimmedPoint(seg.end, segments, 'end');
+    if (e < s) {
+      const fallback = remapTrimmedSpan(seg.start, seg.end, segments, totalDuration);
+      return { ...seg, start: fallback.start, end: fallback.end };
+    }
+    const clampedStart = Number(Math.max(0, Math.min(totalDuration, s)).toFixed(3));
+    const clampedEnd = Number(
+      Math.max(clampedStart + 0.02, Math.min(totalDuration, e)).toFixed(3)
+    );
+    return {
+      ...seg,
+      start: clampedStart,
+      end: clampedEnd,
+    };
+  });
+
+  return {
+    ...chunkTranscript,
+    words,
+    segments: remappedSegments,
+  };
 }
 
 interface RawChunkTranscript {
@@ -660,7 +897,7 @@ export async function transcribeWithOpenRouter(
   options: TranscribeOptions,
   apiKey: string,
   onProgress?: (progress: TranscribeProgress) => void,
-  opts?: { maxRetries?: number; signal?: AbortSignal }
+  opts?: { maxRetries?: number; signal?: AbortSignal; keptIntervals?: TimeInterval[] }
 ): Promise<TranscriptData> {
   if (!apiKey) {
     throw new Error(
@@ -670,7 +907,41 @@ export async function transcribeWithOpenRouter(
 
   const maxRetries = opts?.maxRetries ?? 3;
   const signal = opts?.signal;
-  const chunks = planAudioChunks(totalDuration, vad);
+
+  const requestedTrim = Boolean(options.trimSilenceBeforeTranscribe && opts?.keptIntervals);
+  const keptIntervals = opts?.keptIntervals ?? [];
+
+  if (requestedTrim && keptIntervals.length === 0) {
+    onProgress?.({
+      stage: 'done',
+      chunkIndex: 1,
+      totalChunks: 1,
+      percent: 100,
+      message: 'No speech detected by VAD (0 words).',
+    });
+    return {
+      model: options.model,
+      language: options.language !== 'auto' ? options.language : undefined,
+      diarized: false,
+      estimatedWordTimings: false,
+      createdAt: new Date().toISOString(),
+      words: [],
+      segments: [],
+    };
+  }
+
+  const isWholeFileKept =
+    keptIntervals.length === 1 &&
+    keptIntervals[0].start <= 0.05 &&
+    keptIntervals[0].end >= totalDuration - 0.05;
+
+  const useTrimmedPath = requestedTrim && !isWholeFileKept;
+  const trimmedChunks = useTrimmedPath
+    ? planTrimmedAudioChunks(keptIntervals, totalDuration, vad)
+    : [];
+  const fullChunks = useTrimmedPath ? [] : planAudioChunks(totalDuration, vad);
+  const totalChunks = useTrimmedPath ? trimmedChunks.length : fullChunks.length;
+
   const workDir = fs.mkdtempSync(path.join(getCacheDir(), 'stt-'));
 
   const allWords: WordToken[] = [];
@@ -679,31 +950,44 @@ export async function transcribeWithOpenRouter(
   let detectedLanguage: string | undefined;
 
   try {
-    for (let i = 0; i < chunks.length; i++) {
+    for (let i = 0; i < totalChunks; i++) {
       if (signal?.aborted) {
         const err = new Error('Operation cancelled.');
         err.name = 'AbortError';
         throw err;
       }
-      const chunk = chunks[i];
       const chunkPath = path.join(workDir, `chunk-${i}.mp3`);
 
       onProgress?.({
         stage: 'chunking',
         chunkIndex: i + 1,
-        totalChunks: chunks.length,
-        percent: Math.round((i / chunks.length) * 90),
-        message: `Chunk ${i + 1}/${chunks.length} slicing...`,
+        totalChunks,
+        percent: Math.round((i / totalChunks) * 90),
+        message: useTrimmedPath
+          ? `Trimmed chunk ${i + 1}/${totalChunks} slicing...`
+          : `Chunk ${i + 1}/${totalChunks} slicing...`,
       });
 
-      await sliceAudioChunkForStt(filePath, chunk.start, chunk.end, chunkPath, signal);
+      if (useTrimmedPath) {
+        const plan = trimmedChunks[i];
+        await sliceTrimmedAudioChunkForStt(
+          filePath,
+          plan.segments.map((s) => ({ start: s.sourceStart, end: s.sourceEnd })),
+          STT_STITCH_GAP_SEC,
+          chunkPath,
+          signal
+        );
+      } else {
+        const chunk = fullChunks[i];
+        await sliceAudioChunkForStt(filePath, chunk.start, chunk.end, chunkPath, signal);
+      }
 
       onProgress?.({
         stage: 'uploading',
         chunkIndex: i + 1,
-        totalChunks: chunks.length,
-        percent: Math.round(((i + 0.35) / chunks.length) * 90),
-        message: `OpenRouter STT (${i + 1}/${chunks.length})`,
+        totalChunks,
+        percent: Math.round(((i + 0.35) / totalChunks) * 90),
+        message: `OpenRouter STT (${i + 1}/${totalChunks})`,
       });
 
       const raw = await sendChunkWithRetries(
@@ -715,15 +999,23 @@ export async function transcribeWithOpenRouter(
           onProgress?.({
             stage: 'uploading',
             chunkIndex: i + 1,
-            totalChunks: chunks.length,
-            percent: Math.round(((i + 0.35) / chunks.length) * 90),
-            message: `Retry ${attempt}/${maxRetries} in ${(waitMs / 1000).toFixed(1)}s (chunk ${i + 1}/${chunks.length})`,
+            totalChunks,
+            percent: Math.round(((i + 0.35) / totalChunks) * 90),
+            message: `Retry ${attempt}/${maxRetries} in ${(waitMs / 1000).toFixed(1)}s (chunk ${i + 1}/${totalChunks})`,
           });
         },
         signal
       );
 
-      const parsed = parseOpenRouterSttResponse(raw, chunk.start, i, chunk.end - chunk.start);
+      let parsed: RawChunkTranscript;
+      if (useTrimmedPath) {
+        const plan = trimmedChunks[i];
+        const rawParsed = parseOpenRouterSttResponse(raw, 0, i, plan.chunkDuration);
+        parsed = remapTrimmedChunkTranscript(rawParsed, plan.segments, totalDuration);
+      } else {
+        const chunk = fullChunks[i];
+        parsed = parseOpenRouterSttResponse(raw, chunk.start, i, chunk.end - chunk.start);
+      }
 
       allWords.push(...parsed.words);
       allSegments.push(...parsed.segments);
@@ -735,8 +1027,8 @@ export async function transcribeWithOpenRouter(
 
     onProgress?.({
       stage: 'stitching',
-      chunkIndex: chunks.length,
-      totalChunks: chunks.length,
+      chunkIndex: totalChunks,
+      totalChunks,
       percent: 96,
       message: 'Aligning transcript timestamps...',
     });
@@ -751,8 +1043,8 @@ export async function transcribeWithOpenRouter(
 
     onProgress?.({
       stage: 'done',
-      chunkIndex: chunks.length,
-      totalChunks: chunks.length,
+      chunkIndex: totalChunks,
+      totalChunks,
       percent: 100,
       message: `Transcribed ${allWords.length} words.`,
     });

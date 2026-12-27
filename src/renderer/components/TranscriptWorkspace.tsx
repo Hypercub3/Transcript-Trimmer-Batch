@@ -611,6 +611,31 @@ export const TranscriptWorkspace = forwardRef<TranscriptWorkspaceHandle, Transcr
             />
             Diarize
           </label>
+
+          <label
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 5,
+              fontSize: 12,
+              cursor: 'pointer',
+              padding: '0 4px',
+            }}
+            title="Apply VAD cuts before sending audio to OpenRouter STT and remap timestamps back to the original timeline"
+          >
+            <input
+              type="checkbox"
+              checked={Boolean(transcribeOptions.trimSilenceBeforeTranscribe)}
+              disabled={transcribing}
+              onChange={(e) =>
+                onTranscribeOptionsChange({
+                  ...transcribeOptions,
+                  trimSilenceBeforeTranscribe: e.target.checked,
+                })
+              }
+            />
+            Skip VAD silence
+          </label>
         </div>
 
         <div className="toolbar-group">

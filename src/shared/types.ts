@@ -105,6 +105,7 @@ export interface TranscribeOptions {
   model: string;
   language?: string;
   diarize: boolean;
+  trimSilenceBeforeTranscribe?: boolean;
 }
 
 export interface TranscribeProgress {
@@ -581,6 +582,7 @@ export const DEFAULT_BATCH_CONFIG: BatchJobConfig = {
     model: 'openai/whisper-large-v3-turbo',
     language: 'auto',
     diarize: false,
+    trimSilenceBeforeTranscribe: false,
   },
   autoCutFillers: true,
   fillerWords: [...DEFAULT_FILLER_WORDS],

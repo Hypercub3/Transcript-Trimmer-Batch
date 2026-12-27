@@ -1675,6 +1675,18 @@ export class BatchRunner {
     item.percent = 40;
     this.emit();
 
+    const sttVadConfig =
+      state?.hasCustomVad && state.customVadConfig ? state.customVadConfig : config.vadConfig;
+    const sttKeptIntervals = config.transcribeOptions.trimSilenceBeforeTranscribe
+      ? computeEffectiveKeptIntervals(
+          totalDuration,
+          vad,
+          sttVadConfig,
+          state?.manualOverrides ?? [],
+          []
+        )
+      : undefined;
+
     const transcript = await transcribeWithOpenRouter(
       sourceFilePath,
       totalDuration,
@@ -1686,7 +1698,7 @@ export class BatchRunner {
         item.percent = 40 + Math.round(prog.percent * 0.56);
         this.emit();
       },
-      { maxRetries: config.maxRetries, signal }
+      { maxRetries: config.maxRetries, signal, keptIntervals: sttKeptIntervals }
     );
 
     let manualOverrides = [...(state?.manualOverrides ?? [])];
@@ -1945,6 +1957,18 @@ export class BatchRunner {
       item.percent = 44;
       this.emit();
 
+      const sttVadConfig =
+        state?.hasCustomVad && state.customVadConfig ? state.customVadConfig : config.vadConfig;
+      const sttKeptIntervals = config.transcribeOptions.trimSilenceBeforeTranscribe
+        ? computeEffectiveKeptIntervals(
+            totalDuration,
+            vad,
+            sttVadConfig,
+            state?.manualOverrides ?? [],
+            []
+          )
+        : undefined;
+
       transcript = await transcribeWithOpenRouter(
         item.filePath,
         totalDuration,
@@ -1956,7 +1980,7 @@ export class BatchRunner {
           item.percent = 44 + Math.round(prog.percent * 0.32);
           this.emit();
         },
-        { maxRetries: config.maxRetries, signal }
+        { maxRetries: config.maxRetries, signal, keptIntervals: sttKeptIntervals }
       );
       newlyTranscribed = true;
 

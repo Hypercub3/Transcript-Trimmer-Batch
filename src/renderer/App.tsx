@@ -2247,6 +2247,7 @@ export default function App() {
                 {config.transcribeOptions.language && config.transcribeOptions.language !== 'auto'
                   ? config.transcribeOptions.language.toUpperCase()
                   : 'Auto'}
+                {config.transcribeOptions.trimSilenceBeforeTranscribe ? ' · Pre-trim VAD' : ''}
                 {config.autoCutFillers ? ' · Fillers on' : ' · Fillers off'}
               </div>
             ) : (
@@ -2367,6 +2368,30 @@ export default function App() {
                   />
                 </div>
               )}
+
+              <label className="check-row boxed" style={{ marginTop: 8 }}>
+                <input
+                  type="checkbox"
+                  disabled={snapshot.running}
+                  checked={Boolean(config.transcribeOptions.trimSilenceBeforeTranscribe)}
+                  onChange={(e) =>
+                    setConfig((prev) => ({
+                      ...prev,
+                      transcribeOptions: {
+                        ...prev.transcribeOptions,
+                        trimSilenceBeforeTranscribe: e.target.checked,
+                      },
+                    }))
+                  }
+                />
+                <div>
+                  <div className="check-title">Skip VAD silence before transcribing</div>
+                  <div className="check-sub">
+                    Sends only VAD-kept speech to OpenRouter STT and remaps timestamps back to the
+                    original timeline.
+                  </div>
+                </div>
+              </label>
 
               <div className="check-row boxed" style={{ marginTop: 8, flexDirection: 'column', gap: 6 }}>
                 <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', width: '100%', gap: 8 }}>
@@ -3657,6 +3682,9 @@ export default function App() {
       {showSettingsModal && (
         <SettingsModal
           settings={settings}
+          trimSilenceBeforeTranscribe={Boolean(
+            config.transcribeOptions.trimSilenceBeforeTranscribe
+          )}
           onClose={() => setShowSettingsModal(false)}
           onSaveApiKey={async (key) => {
             const updated = await window.batchApi.setApiKey(key);
@@ -3664,7 +3692,22 @@ export default function App() {
             refreshModels();
           }}
           onSaveSettings={async (patch) => {
-            const updated = await window.batchApi.saveSettings(patch);
+            const { trimSilenceBeforeTranscribe, ...settingsPatch } = patch;
+            let nextBatchConfig: BatchJobConfig | null = null;
+            if (trimSilenceBeforeTranscribe !== undefined) {
+              nextBatchConfig = {
+                ...config,
+                transcribeOptions: {
+                  ...config.transcribeOptions,
+                  trimSilenceBeforeTranscribe,
+                },
+              };
+              setConfig(nextBatchConfig);
+            }
+            const updated = await window.batchApi.saveSettings({
+              ...settingsPatch,
+              ...(nextBatchConfig ? { lastBatchConfig: nextBatchConfig } : {}),
+            });
             setSettings(updated);
             if (patch.defaultFillerWords) {
               setConfig((prev) => ({ ...prev, fillerWords: patch.defaultFillerWords! }));

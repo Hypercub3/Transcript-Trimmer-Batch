@@ -848,6 +848,9 @@ export function buildCliCommandPreview(
     if (config.transcribeOptions.diarize) {
       lines.push(`  --diarize`);
     }
+    if (config.transcribeOptions.trimSilenceBeforeTranscribe) {
+      lines.push(`  --trim-before-transcribe`);
+    }
     if (config.autoCutFillers) {
       lines.push(`  --cut-fillers`);
       const normalizedCur = config.fillerWords.map((w) => w.trim().toLowerCase()).filter(Boolean);

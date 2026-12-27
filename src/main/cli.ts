@@ -40,6 +40,7 @@ Options:
   --model <model-id>          OpenRouter STT model (default: openai/whisper-large-v3-turbo)
   --language <code>           Language code or auto (default: auto)
   --diarize                   Enable speaker diarization
+  --trim-before-transcribe    Skip VAD-cut silence before sending audio to STT (remaps timestamps)
   --cut-fillers               Automatically cut filler words when transcribing (default: on)
   --no-cut-fillers            Disable automatic filler-word cutting when transcribing
   --fillers <csv>             Comma-separated filler words/phrases (e.g. "um,uh,you know")
@@ -221,6 +222,9 @@ export function parseBatchCliArgs(
         break;
       case '--diarize':
         config.transcribeOptions.diarize = true;
+        break;
+      case '--trim-before-transcribe':
+        config.transcribeOptions.trimSilenceBeforeTranscribe = true;
         break;
       case '--cut-fillers':
         config.autoCutFillers = true;

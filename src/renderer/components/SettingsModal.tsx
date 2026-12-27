@@ -4,6 +4,7 @@ import { AppSettings, StartupBehavior } from '@shared/types';
 
 interface SettingsModalProps {
   settings: AppSettings;
+  trimSilenceBeforeTranscribe: boolean;
   onClose: () => void;
   onSaveApiKey: (apiKey: string) => Promise<void>;
   onSaveSettings: (patch: {
@@ -11,12 +12,14 @@ interface SettingsModalProps {
     theme?: 'dark' | 'light';
     startupBehavior?: StartupBehavior;
     autoAnalyzeVadOnAdd?: boolean;
+    trimSilenceBeforeTranscribe?: boolean;
   }) => Promise<void>;
   onTestOpenRouter: () => Promise<{ ok: boolean; message: string }>;
 }
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   settings,
+  trimSilenceBeforeTranscribe: initialTrimSilenceBeforeTranscribe,
   onClose,
   onSaveApiKey,
   onSaveSettings,
@@ -30,6 +33,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   );
   const [autoAnalyzeVadOnAdd, setAutoAnalyzeVadOnAdd] = useState<boolean>(
     settings.autoAnalyzeVadOnAdd
+  );
+  const [trimSilenceBeforeTranscribe, setTrimSilenceBeforeTranscribe] = useState<boolean>(
+    initialTrimSilenceBeforeTranscribe
   );
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
@@ -89,6 +95,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       theme,
       startupBehavior,
       autoAnalyzeVadOnAdd,
+      trimSilenceBeforeTranscribe,
     });
     onClose();
   };
@@ -203,6 +210,24 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <div className="check-sub">
                   Pre-analyzes newly added files offline so trimmed duration estimates and cut maps
                   appear immediately without exporting audio.
+                </div>
+              </div>
+            </label>
+          </div>
+
+          <div className="form-field">
+            <label className="check-row boxed">
+              <input
+                type="checkbox"
+                checked={trimSilenceBeforeTranscribe}
+                onChange={(e) => setTrimSilenceBeforeTranscribe(e.target.checked)}
+              />
+              <div>
+                <div className="check-title">Skip VAD-cut silence before transcribing</div>
+                <div className="check-sub">
+                  Sends only VAD-kept speech to OpenRouter STT and remaps timestamps back to the
+                  original timeline (reduces cost and silence hallucinations; un-cutting silence
+                  later will require re-transcribing).
                 </div>
               </div>
             </label>

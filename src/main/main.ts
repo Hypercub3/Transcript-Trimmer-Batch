@@ -775,6 +775,7 @@ function registerIpcHandlers(): void {
         duration: number;
         vad: VadAnalysisData | null;
         options: TranscribeOptions;
+        keptIntervals?: TimeInterval[];
       }
     ): Promise<TranscriptData> => {
       const { key } = getStoredApiKey();
@@ -793,7 +794,7 @@ function registerIpcHandlers(): void {
           params.options,
           key,
           (prog) => evt.sender.send('editor:transcribeProgress', prog),
-          { signal: controller.signal }
+          { signal: controller.signal, keptIntervals: params.keptIntervals }
         );
       } finally {
         if (activeEditorTranscribeAbort === controller) {

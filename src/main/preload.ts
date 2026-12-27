@@ -121,6 +121,7 @@ export interface BatchElectronApi {
     duration: number;
     vad: VadAnalysisData | null;
     options: TranscribeOptions;
+    keptIntervals?: TimeInterval[];
   }) => Promise<TranscriptData>;
   cancelEditorTranscribe: () => Promise<void>;
   saveProjectDialog: (defaultName: string) => Promise<string | null>;
