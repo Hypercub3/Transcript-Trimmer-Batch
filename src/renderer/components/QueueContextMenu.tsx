@@ -6,6 +6,7 @@ import {
   FolderOpen,
   Pencil,
   Play,
+  RefreshCw,
   RotateCcw,
   Scissors,
   SlidersHorizontal,
@@ -22,11 +23,13 @@ export interface QueueContextMenuProps {
   running: boolean;
   presets: VadPreset[];
   transcribeEstCost: number | null;
+  retranscribeEstCost: number | null;
   onClose: () => void;
   onOpenEditor: (itemId: string) => void;
   onRunSelected: (items: BatchFileItem[]) => void;
   onAnalyzeVadSelected: (items: BatchFileItem[]) => void;
   onTranscribeSelected: (items: BatchFileItem[]) => void;
+  onRetranscribeSelected: (items: BatchFileItem[]) => void;
   onApplyFillerCuts: (items: BatchFileItem[]) => void;
   onOpenPhraseCut: (items: BatchFileItem[]) => void;
   onApplyVadPreset: (items: BatchFileItem[], preset: VadPreset) => void;
@@ -43,11 +46,13 @@ export const QueueContextMenu: React.FC<QueueContextMenuProps> = ({
   running,
   presets,
   transcribeEstCost,
+  retranscribeEstCost,
   onClose,
   onOpenEditor,
   onRunSelected,
   onAnalyzeVadSelected,
   onTranscribeSelected,
+  onRetranscribeSelected,
   onApplyFillerCuts,
   onOpenPhraseCut,
   onApplyVadPreset,
@@ -189,25 +194,47 @@ export const QueueContextMenu: React.FC<QueueContextMenuProps> = ({
         </span>
       </button>
 
-      <button
-        type="button"
-        className="ctx-item"
-        role="menuitem"
-        disabled={running || untranscribedCount === 0}
-        onClick={() => invoke(() => onTranscribeSelected(items))}
-      >
-        <Sparkles size={13} />
-        <span className="ctx-item-label">
-          {untranscribedCount === 0
-            ? 'Already Transcribed'
-            : isSingle
+      {untranscribedCount > 0 && (
+        <button
+          type="button"
+          className="ctx-item"
+          role="menuitem"
+          disabled={running}
+          onClick={() => invoke(() => onTranscribeSelected(items))}
+        >
+          <Sparkles size={13} />
+          <span className="ctx-item-label">
+            {isSingle
               ? 'Transcribe File'
               : `Transcribe Selected (${untranscribedCount})`}
-        </span>
-        {untranscribedCount > 0 && transcribeEstCost !== null && (
-          <span className="ctx-shortcut">~${transcribeEstCost.toFixed(2)}</span>
-        )}
-      </button>
+          </span>
+          {transcribeEstCost !== null && (
+            <span className="ctx-shortcut">~${transcribeEstCost.toFixed(2)}</span>
+          )}
+        </button>
+      )}
+
+      {transcribedCount > 0 && (
+        <button
+          type="button"
+          className="ctx-item"
+          role="menuitem"
+          disabled={running}
+          onClick={() => invoke(() => onRetranscribeSelected(items))}
+        >
+          <RefreshCw size={13} />
+          <span className="ctx-item-label">
+            {isSingle
+              ? 'Re-transcribe File'
+              : untranscribedCount > 0
+                ? `Re-transcribe All Selected (${count})`
+                : `Re-transcribe Selected (${count})`}
+          </span>
+          {retranscribeEstCost !== null && (
+            <span className="ctx-shortcut">~${retranscribeEstCost.toFixed(2)}</span>
+          )}
+        </button>
+      )}
 
       {transcribedCount > 0 && (
         <>

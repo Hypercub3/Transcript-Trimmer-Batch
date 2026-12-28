@@ -579,7 +579,7 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle(
     'batch:transcribeAll',
-    async (_evt, config: BatchJobConfig, opts?: { itemIds?: string[] }) => {
+    async (_evt, config: BatchJobConfig, opts?: { itemIds?: string[]; force?: boolean }) => {
       savePersistedSettings({
         lastModel: config.transcribeOptions.model,
         lastBatchConfig: config,
@@ -759,6 +759,9 @@ function registerIpcHandlers(): void {
       hasCustomVad: loaded.hasCustomVad,
       customVadConfig: loaded.customVadConfig,
       projectPath: loaded.projectPath,
+      isProject: loaded.isProject,
+      hasExportedOutputs: loaded.hasExportedOutputs,
+      initialEdited: loaded.initialEdited,
     };
   });
 

@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import {
   buildCliCommandPreview,
   buildFillerWordOverrides,
+  buildWordCutOverrides,
   computeEffectiveKeptIntervals,
   computeRetimedWords,
   computeTrimmedDuration,
@@ -154,5 +155,111 @@ describe('timelineEngine (batch extensions)', () => {
       [{ id: 'preset-custom-xyz123', name: 'My Podcast', config: { ...DEFAULT_VAD_CONFIG } }]
     );
     expect(cmd).toContain('--vad-preset "My Podcast"');
+  });
+
+  it('prunes VAD pre/post padding and inter-word slivers when deleting all words', () => {
+    const hopSec = 0.032;
+    const totalDuration = 6.4;
+    const probs = new Array<number>(200).fill(0.05);
+    // Two speech islands: ~0.64..1.60s and ~3.20..4.48s
+    for (let i = 20; i < 50; i++) probs[i] = 0.9;
+    for (let i = 100; i < 140; i++) probs[i] = 0.9;
+    const vad: VadAnalysisData = {
+      sampleRate: 16000,
+      frameSamples: 512,
+      hopSec,
+      totalDuration,
+      probabilities: probs,
+    };
+    const words: WordToken[] = [
+      { id: 'w1', text: 'First', start: 0.66, end: 1.0 },
+      { id: 'w2', text: 'part', start: 1.4, end: 1.58 }, // 0.40s gap (> 0.35s) inside island 1
+      { id: 'w3', text: 'Second', start: 3.22, end: 3.7 },
+      { id: 'w4', text: 'part', start: 4.15, end: 4.46 }, // 0.45s gap inside island 2
+    ];
+
+    // Even when deleted individually (not merged), no orphan slivers should survive
+    const individualCuts = words.map((w) => ({
+      id: `cut-${w.id}`,
+      start: w.start - 0.015,
+      end: w.end + 0.015,
+      action: 'cut' as const,
+      reason: 'word' as const,
+    }));
+    const keptIndividual = computeEffectiveKeptIntervals(
+      totalDuration,
+      vad,
+      DEFAULT_VAD_CONFIG,
+      individualCuts,
+      words
+    );
+    expect(keptIndividual).toEqual([]);
+
+    // And contiguous word selection bridges across >0.35s gaps in a single override
+    const contiguousOverrides = buildWordCutOverrides(words, words, totalDuration, 'word');
+    expect(contiguousOverrides).toHaveLength(1);
+    const keptContiguous = computeEffectiveKeptIntervals(
+      totalDuration,
+      vad,
+      DEFAULT_VAD_CONFIG,
+      contiguousOverrides,
+      words
+    );
+    expect(keptContiguous).toEqual([]);
+  });
+
+  it('prunes orphan padding around a deleted phrase while preserving kept words, untouched VAD islands, and explicit keeps', () => {
+    const hopSec = 0.032;
+    const totalDuration = 8.0;
+    const probs = new Array<number>(250).fill(0.05);
+    // Island 1 (kept speech): ~0.64..1.60s
+    for (let i = 20; i < 50; i++) probs[i] = 0.9;
+    // Island 2 (deleted word): ~2.56..3.20s
+    for (let i = 80; i < 100; i++) probs[i] = 0.9;
+    // Island 3 (untouched non-speech sound effect): ~4.80..5.76s
+    for (let i = 150; i < 180; i++) probs[i] = 0.9;
+    const vad: VadAnalysisData = {
+      sampleRate: 16000,
+      frameSamples: 512,
+      hopSec,
+      totalDuration,
+      probabilities: probs,
+    };
+    const words: WordToken[] = [
+      { id: 'w1', text: 'Hello', start: 0.66, end: 1.05 },
+      { id: 'w2', text: 'world', start: 1.1, end: 1.56 },
+      { id: 'w3', text: 'oops', start: 2.58, end: 3.18 },
+    ];
+
+    const overrides = buildWordCutOverrides([words[2]], words, totalDuration, 'word');
+    const kept = computeEffectiveKeptIntervals(
+      totalDuration,
+      vad,
+      DEFAULT_VAD_CONFIG,
+      overrides,
+      words
+    );
+
+    // Island 2 (and its pre/post padding) is completely gone; Island 1 and untouched Island 3 remain
+    expect(kept).toHaveLength(2);
+    expect(kept[0].start).toBeLessThan(0.66);
+    expect(kept[0].end).toBeGreaterThan(1.56);
+    expect(kept[1].start).toBeGreaterThan(4.5);
+    expect(kept[1].end).toBeGreaterThan(5.7);
+
+    // Explicit manual keep override inside a cut region is respected
+    const keptWithManualKeep = computeEffectiveKeptIntervals(
+      totalDuration,
+      vad,
+      DEFAULT_VAD_CONFIG,
+      [
+        ...overrides,
+        { id: 'keep-1', start: 2.8, end: 3.0, action: 'keep', reason: 'waveform' },
+      ],
+      words
+    );
+    expect(keptWithManualKeep).toHaveLength(3);
+    expect(keptWithManualKeep[1].start).toBeCloseTo(2.8, 2);
+    expect(keptWithManualKeep[1].end).toBeCloseTo(3.0, 2);
   });
 });

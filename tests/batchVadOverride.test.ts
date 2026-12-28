@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { BatchRunner } from '../src/main/batchRunner';
+import { editorStatesEqual, hasCustomEditorEdits } from '../src/shared/timelineEngine';
 import {
   BatchFileItem,
   DEFAULT_BATCH_CONFIG,
@@ -217,5 +218,194 @@ describe('BatchRunner per-file VAD override & edit state', () => {
     runner.removeItems(['b']);
     snap = runner.getSnapshot();
     expect(snap.items.map((i) => i.id)).toEqual(['a']);
+  });
+
+  it('clears Edited badge and restores stage when Custom VAD is reset back to Batch default', () => {
+    const runner = new BatchRunner({ getApiKey: () => null });
+    const vad = makeMockVad();
+    const transcript = {
+      model: 'test-model',
+      diarized: false,
+      estimatedWordTimings: false,
+      createdAt: '2026-01-01T00:00:00Z',
+      words: [
+        { id: 'w1', text: 'Hello', start: 0.6, end: 0.9 },
+        { id: 'w2', text: 'world', start: 2.3, end: 2.7 },
+      ],
+      segments: [],
+    };
+    const itemA: BatchFileItem = {
+      ...makeMockItem('a', 'queued'),
+      stage: 'Transcribed (2 words) · ready',
+      cachedTranscript: true,
+      hasTranscript: true,
+    };
+    runner.setItems([itemA]);
+
+    // Seed initial transcribed state (unedited, inheriting Batch VAD)
+    runner.saveEditorState({
+      itemId: 'a',
+      vad,
+      waveform: null,
+      transcript,
+      manualOverrides: [],
+      wordEdits: {},
+      fillerWords: [],
+      hasCustomVad: false,
+      customVadConfig: null,
+      effectiveVadConfig: { ...DEFAULT_VAD_CONFIG },
+      projectPath: null,
+      markEdited: false,
+    });
+
+    // 1. User changes preset in editor (debounced auto-save marks item Edited)
+    const customVad: VadConfig = { ...DEFAULT_VAD_CONFIG, startThreshold: 0.35, endThreshold: 0.25 };
+    let snap = runner.saveEditorState({
+      itemId: 'a',
+      vad,
+      waveform: null,
+      transcript,
+      manualOverrides: [],
+      wordEdits: {},
+      fillerWords: [],
+      hasCustomVad: true,
+      customVadConfig: customVad,
+      effectiveVadConfig: customVad,
+      projectPath: null,
+      markEdited: true,
+    });
+    expect(snap.items[0].edited).toBe(true);
+    expect(snap.items[0].hasCustomVad).toBe(true);
+    expect(snap.items[0].stage).toBe('Edited · ready to export');
+
+    // 2. User clicks "Reset to Batch" -> reverts to inheriting Batch VAD -> Edited clears & stage restores
+    snap = runner.saveEditorState({
+      itemId: 'a',
+      vad,
+      waveform: null,
+      transcript,
+      manualOverrides: [],
+      wordEdits: {},
+      fillerWords: [],
+      hasCustomVad: false,
+      customVadConfig: null,
+      effectiveVadConfig: { ...DEFAULT_VAD_CONFIG },
+      projectPath: null,
+      markEdited: false,
+    });
+    expect(snap.items[0].edited).toBe(false);
+    expect(snap.items[0].hasCustomVad).toBe(false);
+    expect(snap.items[0].stage).toBe('Transcribed (2 words) · ready');
+
+    // 3. Same via queue context menu "Reset Custom VAD to Batch" when item was edited solely by Custom VAD
+    runner.saveEditorState({
+      itemId: 'a',
+      vad,
+      waveform: null,
+      transcript,
+      manualOverrides: [],
+      wordEdits: {},
+      fillerWords: [],
+      hasCustomVad: true,
+      customVadConfig: customVad,
+      effectiveVadConfig: customVad,
+      projectPath: null,
+      markEdited: true,
+    });
+    snap = runner.resetItemsVadToBatch(['a'], DEFAULT_VAD_CONFIG);
+    expect(snap.items[0].edited).toBe(false);
+    expect(snap.items[0].hasCustomVad).toBe(false);
+    expect(snap.items[0].stage).toBe('Transcribed (2 words) · ready');
+
+    // 4. If item also has manual overrides, resetting VAD to Batch keeps Edited = true
+    runner.saveEditorState({
+      itemId: 'a',
+      vad,
+      waveform: null,
+      transcript,
+      manualOverrides: [{ id: 'c1', start: 0.6, end: 0.9, action: 'cut', reason: 'word' }],
+      wordEdits: {},
+      fillerWords: [],
+      hasCustomVad: true,
+      customVadConfig: customVad,
+      effectiveVadConfig: customVad,
+      projectPath: null,
+      markEdited: true,
+    });
+    snap = runner.resetItemsVadToBatch(['a'], DEFAULT_VAD_CONFIG);
+    expect(snap.items[0].hasCustomVad).toBe(false);
+    expect(snap.items[0].edited).toBe(true);
+  });
+
+  it('restores done status when edits to an exported file are reset/undone back to baseline', () => {
+    const runner = new BatchRunner({ getApiKey: () => null });
+    const vad = makeMockVad();
+    const doneItem = makeMockItem('done1', 'done');
+    runner.setItems([doneItem]);
+
+    // Edit VAD on an already-exported file -> marks Edited and queues
+    const customVad: VadConfig = { ...DEFAULT_VAD_CONFIG, startThreshold: 0.35, endThreshold: 0.25 };
+    let snap = runner.saveEditorState({
+      itemId: 'done1',
+      vad,
+      waveform: null,
+      transcript: null,
+      manualOverrides: [],
+      wordEdits: {},
+      fillerWords: [],
+      hasCustomVad: true,
+      customVadConfig: customVad,
+      effectiveVadConfig: customVad,
+      projectPath: null,
+      markEdited: true,
+    });
+    expect(snap.items[0].edited).toBe(true);
+    expect(snap.items[0].status).toBe('queued');
+
+    // Reset back to baseline -> restores done status and clears Edited
+    snap = runner.saveEditorState({
+      itemId: 'done1',
+      vad,
+      waveform: null,
+      transcript: null,
+      manualOverrides: [],
+      wordEdits: {},
+      fillerWords: [],
+      hasCustomVad: false,
+      customVadConfig: null,
+      effectiveVadConfig: { ...DEFAULT_VAD_CONFIG },
+      projectPath: null,
+      markEdited: false,
+    });
+    expect(snap.items[0].edited).toBe(false);
+    expect(snap.items[0].status).toBe('done');
+    expect(snap.items[0].stage).toBe('Export complete');
+    expect(snap.items[0].percent).toBe(100);
+  });
+
+  it('compares editable editor states cleanly for baseline and custom-edit checks', () => {
+    const base = {
+      hasCustomVad: false,
+      vadConfig: { ...DEFAULT_VAD_CONFIG },
+      manualOverrides: [],
+      wordEdits: {},
+    };
+    const altBatchVad: VadConfig = { ...DEFAULT_VAD_CONFIG, minSilenceMs: 250 };
+
+    // Inheriting Batch VAD ignores vadConfig values when both have hasCustomVad = false
+    expect(
+      editorStatesEqual(base, { ...base, vadConfig: altBatchVad })
+    ).toBe(true);
+    expect(hasCustomEditorEdits(base)).toBe(false);
+
+    // Pinning custom VAD differs from baseline even with identical numbers
+    const pinned = { ...base, hasCustomVad: true };
+    expect(editorStatesEqual(base, pinned)).toBe(false);
+    expect(hasCustomEditorEdits(pinned)).toBe(true);
+
+    // Manual overrides and word edits are detected
+    const withWordEdit = { ...base, wordEdits: { w1: 'fixed' } };
+    expect(editorStatesEqual(base, withWordEdit)).toBe(false);
+    expect(hasCustomEditorEdits(withWordEdit)).toBe(true);
   });
 });

@@ -30,6 +30,7 @@ import {
   generateRetimedSrt,
   generateRetimedTxt,
   generateRetimedVtt,
+  hasCustomEditorEdits,
   resolveBatchOutputPath,
 } from '../shared/timelineEngine';
 import {
@@ -79,6 +80,20 @@ export interface LoadedEditorData {
   hasCustomVad: boolean;
   customVadConfig: VadConfig | null;
   projectPath: string | null;
+  isProject: boolean;
+  hasExportedOutputs: boolean;
+  initialEdited: boolean;
+}
+
+interface EditorSessionMeta {
+  status: BatchFileItem['status'];
+  stage: string;
+  percent: number;
+  selected: boolean;
+  edited: boolean;
+  log: string;
+  error: string | null;
+  hasTranscript: boolean;
 }
 
 function isAbortError(err: unknown): boolean {
@@ -373,6 +388,7 @@ export interface BatchRunnerOptions {
 export class BatchRunner {
   private items: BatchFileItem[] = [];
   private workStates = new Map<string, ItemWorkState>();
+  private editorSessionMeta = new Map<string, EditorSessionMeta>();
   private running = false;
   private paused = false;
   private activeWorkers = 0;
@@ -450,6 +466,7 @@ export class BatchRunner {
     }
 
     this.workStates.clear();
+    this.editorSessionMeta.clear();
     let missingCount = 0;
 
     const restoredItems: BatchFileItem[] = [];
@@ -516,6 +533,9 @@ export class BatchRunner {
     for (const key of this.workStates.keys()) {
       if (!validIds.has(key)) this.workStates.delete(key);
     }
+    for (const key of this.editorSessionMeta.keys()) {
+      if (!validIds.has(key)) this.editorSessionMeta.delete(key);
+    }
     this.emit();
   }
 
@@ -545,6 +565,7 @@ export class BatchRunner {
     if (!target || target.status === 'running') return;
     this.items = this.items.filter((i) => i.id !== id);
     this.workStates.delete(id);
+    this.editorSessionMeta.delete(id);
     this.emit();
   }
 
@@ -569,7 +590,10 @@ export class BatchRunner {
         .map((i) => i.id)
     );
     this.items = this.items.filter((i) => !removedIds.has(i.id));
-    for (const id of removedIds) this.workStates.delete(id);
+    for (const id of removedIds) {
+      this.workStates.delete(id);
+      this.editorSessionMeta.delete(id);
+    }
     this.emit();
   }
 
@@ -577,6 +601,7 @@ export class BatchRunner {
     if (this.running) return;
     this.items = [];
     this.workStates.clear();
+    this.editorSessionMeta.clear();
     this.emit();
   }
 
@@ -587,7 +612,10 @@ export class BatchRunner {
     );
     if (removedIds.size === 0) return;
     this.items = this.items.filter((i) => !removedIds.has(i.id));
-    for (const id of removedIds) this.workStates.delete(id);
+    for (const id of removedIds) {
+      this.workStates.delete(id);
+      this.editorSessionMeta.delete(id);
+    }
     this.emit();
   }
 
@@ -599,7 +627,10 @@ export class BatchRunner {
     );
     if (removedIds.size === 0) return;
     this.items = this.items.filter((i) => !removedIds.has(i.id));
-    for (const id of removedIds) this.workStates.delete(id);
+    for (const id of removedIds) {
+      this.workStates.delete(id);
+      this.editorSessionMeta.delete(id);
+    }
     this.emit();
   }
 
@@ -609,6 +640,7 @@ export class BatchRunner {
     let count = 0;
     for (const item of this.items) {
       if (!idSet.has(item.id) || item.status === 'running') continue;
+      this.editorSessionMeta.delete(item.id);
       item.status = 'queued';
       item.error = null;
       item.stage = item.edited
@@ -630,6 +662,7 @@ export class BatchRunner {
     let count = 0;
     for (const item of this.items) {
       if (item.status === 'failed' || item.status === 'cancelled') {
+        this.editorSessionMeta.delete(item.id);
         item.status = 'queued';
         item.error = null;
         item.stage = item.cachedVad ? 'Queued (VAD cached)' : 'Queued for retry';
@@ -643,6 +676,7 @@ export class BatchRunner {
 
   resetAllToQueued(): void {
     if (this.running) return;
+    this.editorSessionMeta.clear();
     for (const item of this.items) {
       item.status = 'queued';
       item.error = null;
@@ -663,6 +697,7 @@ export class BatchRunner {
     for (const item of this.items) {
       if (!item.selected) continue;
       if (item.status === 'done' || item.status === 'skipped' || item.status === 'warning') {
+        this.editorSessionMeta.delete(item.id);
         item.status = 'queued';
         item.error = null;
         item.stage = item.cachedVad ? 'Queued (VAD cached)' : 'Queued';
@@ -775,6 +810,16 @@ export class BatchRunner {
     item.hasTranscript = item.cachedTranscript;
     item.transcriptText =
       extractTranscriptSearchText(state.transcript, state.wordEdits) || undefined;
+    this.editorSessionMeta.set(itemId, {
+      status: item.status,
+      stage: item.stage,
+      percent: item.percent,
+      selected: item.selected,
+      edited: item.edited,
+      log: item.log,
+      error: item.error,
+      hasTranscript: item.hasTranscript,
+    });
     this.emit();
 
     onProgress?.(100, 'Editor ready.');
@@ -794,17 +839,49 @@ export class BatchRunner {
       hasCustomVad: state.hasCustomVad,
       customVadConfig: state.customVadConfig,
       projectPath: state.projectPath,
+      isProject: item.isProject,
+      hasExportedOutputs:
+        item.outputs.length > 0 ||
+        item.status === 'done' ||
+        item.status === 'skipped' ||
+        item.status === 'warning',
+      initialEdited: item.edited,
     };
+  }
+
+  private buildDefaultQueuedStage(item: BatchFileItem, state?: ItemWorkState): string {
+    if (item.hasTranscript && state?.transcript && state.transcript.words.length > 0) {
+      return `Transcribed (${state.transcript.words.length.toLocaleString()} words) · ready`;
+    }
+    if (item.isProject) return 'Queued (.ttrim project)';
+    if (item.cachedVad) return 'VAD analyzed · ready';
+    return 'Queued';
+  }
+
+  private buildDefaultQueuedLog(item: BatchFileItem, state?: ItemWorkState): string {
+    if (item.hasTranscript && state?.transcript && state.transcript.words.length > 0) {
+      const fillersCut = item.fillersCutCount;
+      return `Transcribed ${state.transcript.words.length.toLocaleString()} words with ${state.transcript.model}${fillersCut ? ` (${fillersCut} fillers auto-cut)` : ''}. Double-click to edit transcript or click Run Batch to export.`;
+    }
+    if (item.cachedVad && item.trimmedDurationSec !== null && item.durationSec > 0) {
+      const savedPct = Math.round(
+        ((item.durationSec - item.trimmedDurationSec) / item.durationSec) * 100
+      );
+      return `Silero VAD preview ready: ${formatDurationHuman(item.durationSec)} → ~${formatDurationHuman(item.trimmedDurationSec)} (-${savedPct}%, ${item.keptSegmentCount ?? 0} kept speech clips).`;
+    }
+    return '';
   }
 
   /**
    * Persist edits from the interactive editor back onto the queue item & checkpoint.
-   * Marks edited files as queued ("Edited · ready to export") so Run Batch exports them.
+   * Marks edited files as queued ("Edited · ready to export") so Run Batch exports them,
+   * and restores unedited status when changes are reset or undone back to the baseline/batch state.
    */
   saveEditorState(patch: EditorSavePatch): BatchRunnerSnapshot {
     const item = this.items.find((i) => i.id === patch.itemId);
     if (!item) return this.getSnapshot();
 
+    const prevHadTranscript = item.hasTranscript;
     const prev = this.workStates.get(patch.itemId);
     const nextState: ItemWorkState = {
       sourceFilePath: prev?.sourceFilePath ?? item.filePath,
@@ -869,23 +946,81 @@ export class BatchRunner {
     item.wordEditCount = Object.keys(nextState.wordEdits).length;
     item.projectPath = nextState.projectPath;
 
-    if (patch.markEdited && item.status !== 'running') {
-      item.edited = true;
-      item.status = 'queued';
-      item.error = null;
-      item.selected = true;
-      item.percent = 0;
-      const parts: string[] = [];
-      if (item.hasCustomVad) parts.push('Custom VAD');
-      if (item.manualOverrideCount > 0) {
-        parts.push(`${item.manualOverrideCount} cut/keep edit${item.manualOverrideCount === 1 ? '' : 's'}`);
+    if (item.status !== 'running') {
+      const prevMeta = this.editorSessionMeta.get(item.id);
+      const hasCustomEdits = hasCustomEditorEdits({
+        hasCustomVad: nextState.hasCustomVad,
+        manualOverrides: nextState.manualOverrides,
+        wordEdits: nextState.wordEdits,
+      });
+      const isUnexportedQueuedMedia =
+        !item.isProject &&
+        item.outputs.length === 0 &&
+        (prevMeta?.status ?? item.status) === 'queued';
+
+      if (patch.markEdited && !(isUnexportedQueuedMedia && !hasCustomEdits)) {
+        if (!prevMeta) {
+          this.editorSessionMeta.set(item.id, {
+            status: item.status,
+            stage: item.stage,
+            percent: item.percent,
+            selected: item.selected,
+            edited: item.edited,
+            log: item.log,
+            error: item.error,
+            hasTranscript: prevHadTranscript,
+          });
+        }
+        item.edited = true;
+        item.status = 'queued';
+        item.error = null;
+        item.selected = true;
+        item.percent = 0;
+        const parts: string[] = [];
+        if (item.hasCustomVad) parts.push('Custom VAD');
+        if (item.manualOverrideCount > 0) {
+          parts.push(
+            `${item.manualOverrideCount} cut/keep edit${item.manualOverrideCount === 1 ? '' : 's'}`
+          );
+        }
+        if (item.wordEditCount > 0) {
+          parts.push(`${item.wordEditCount} typo fix${item.wordEditCount === 1 ? '' : 'es'}`);
+        }
+        if (item.hasTranscript) parts.push('transcript cached');
+        item.stage = 'Edited · ready to export';
+        item.log = `Edited in interactive editor (${parts.length > 0 ? parts.join(', ') : 'ready'}). Run Batch will export using these changes.`;
+      } else {
+        const transcriptChanged = prev?.transcript !== nextState.transcript;
+        const transcriptWasAdded =
+          item.hasTranscript && !(prevMeta ? prevMeta.hasTranscript : prevHadTranscript);
+
+        if (isUnexportedQueuedMedia && !hasCustomEdits) {
+          item.edited = false;
+          item.status = 'queued';
+          item.error = null;
+          item.percent = 0;
+          if (prevMeta && !prevMeta.edited && !transcriptWasAdded && !transcriptChanged) {
+            item.stage = prevMeta.stage;
+            item.log = prevMeta.log;
+            item.selected = prevMeta.selected;
+          } else {
+            item.stage = this.buildDefaultQueuedStage(item, nextState);
+            item.log = this.buildDefaultQueuedLog(item, nextState);
+          }
+        } else if (prevMeta) {
+          item.edited = prevMeta.edited;
+          item.status = prevMeta.status;
+          item.stage = prevMeta.stage;
+          item.percent = prevMeta.percent;
+          item.selected = prevMeta.selected;
+          item.log = prevMeta.log;
+          item.error = prevMeta.error;
+          if ((transcriptWasAdded || transcriptChanged) && !prevMeta.edited) {
+            item.stage = this.buildDefaultQueuedStage(item, nextState);
+            item.log = this.buildDefaultQueuedLog(item, nextState);
+          }
+        }
       }
-      if (item.wordEditCount > 0) {
-        parts.push(`${item.wordEditCount} typo fix${item.wordEditCount === 1 ? '' : 'es'}`);
-      }
-      if (item.hasTranscript) parts.push('transcript cached');
-      item.stage = 'Edited · ready to export';
-      item.log = `Edited in interactive editor (${parts.length > 0 ? parts.join(', ') : 'ready'}). Run Batch will export using these changes.`;
     }
 
     this.emit();
@@ -906,6 +1041,7 @@ export class BatchRunner {
 
     for (const item of this.items) {
       if (!idSet.has(item.id) || item.status === 'running') continue;
+      this.editorSessionMeta.delete(item.id);
       const state = this.workStates.get(item.id);
       if (state) {
         state.hasCustomVad = false;
@@ -920,6 +1056,16 @@ export class BatchRunner {
         item.status = 'queued';
         item.stage = 'Edited · inherits Batch VAD';
         item.percent = 0;
+      } else if (
+        item.edited &&
+        !item.isProject &&
+        item.outputs.length === 0 &&
+        item.manualOverrideCount === 0 &&
+        item.wordEditCount === 0
+      ) {
+        item.edited = false;
+        item.stage = this.buildDefaultQueuedStage(item, state);
+        item.log = this.buildDefaultQueuedLog(item, state);
       }
       changed = true;
     }
@@ -942,6 +1088,7 @@ export class BatchRunner {
 
     for (const item of this.items) {
       if (!idSet.has(item.id) || item.status === 'running') continue;
+      this.editorSessionMeta.delete(item.id);
       const clonedVad: VadConfig = { ...vadConfig };
       const state = this.workStates.get(item.id);
       if (state) {
@@ -1004,6 +1151,7 @@ export class BatchRunner {
       this.recomputeItemPreview(item, batchVadConfig);
 
       if (matchedWordCount > 0 || nonFillerOverrides.length !== state.manualOverrides.length) {
+        this.editorSessionMeta.delete(item.id);
         item.edited = true;
         if (item.status === 'done' || item.status === 'skipped' || item.status === 'warning') {
           item.status = 'queued';
@@ -1105,6 +1253,7 @@ export class BatchRunner {
       }
 
       if (added.length > 0) {
+        this.editorSessionMeta.delete(item.id);
         state.manualOverrides = [...state.manualOverrides, ...added];
         item.manualOverrideCount = state.manualOverrides.length;
         this.recomputeItemPreview(item, batchVadConfig);
@@ -1432,6 +1581,7 @@ export class BatchRunner {
     maxWorkers: number,
     signal: AbortSignal
   ): Promise<void> {
+    this.editorSessionMeta.delete(item.id);
     item.status = 'running';
     item.error = null;
     this.emit();
@@ -1531,20 +1681,21 @@ export class BatchRunner {
   }
 
   /**
-   * Transcribe all selected queue items that do not yet have a cached transcript,
-   * caching Silero VAD and OpenRouter transcripts without exporting audio yet.
+   * Transcribe selected queue items (skipping items that already have a cached transcript
+   * unless `opts.force` is true), caching Silero VAD and OpenRouter transcripts without exporting audio yet.
    */
   async transcribeAll(
     config: BatchJobConfig,
-    opts?: { itemIds?: string[] }
+    opts?: { itemIds?: string[]; force?: boolean }
   ): Promise<BatchRunnerSnapshot> {
     if (this.running) {
       return this.getSnapshot();
     }
 
     const targetedIds = opts?.itemIds && opts.itemIds.length > 0 ? new Set(opts.itemIds) : null;
+    const force = Boolean(opts?.force);
     const queue = this.items.filter(
-      (i) => (targetedIds ? targetedIds.has(i.id) : i.selected) && !i.hasTranscript
+      (i) => (targetedIds ? targetedIds.has(i.id) : i.selected) && (force || !i.hasTranscript)
     );
     if (queue.length === 0) {
       return this.getSnapshot();
@@ -1560,7 +1711,13 @@ export class BatchRunner {
     for (const item of queue) {
       item.status = 'queued';
       item.error = null;
-      item.stage = item.cachedVad ? 'Waiting for STT (VAD cached)...' : 'Waiting for transcription...';
+      item.stage = item.cachedVad
+        ? item.hasTranscript
+          ? 'Waiting to re-transcribe (VAD cached)...'
+          : 'Waiting for STT (VAD cached)...'
+        : item.hasTranscript
+          ? 'Waiting to re-transcribe...'
+          : 'Waiting for transcription...';
       item.percent = item.cachedVad ? 30 : 0;
     }
 
@@ -1584,6 +1741,12 @@ export class BatchRunner {
     maxWorkers: number,
     signal: AbortSignal
   ): Promise<void> {
+    this.editorSessionMeta.delete(item.id);
+    const wasExported =
+      item.outputs.length > 0 ||
+      item.status === 'done' ||
+      item.status === 'skipped' ||
+      item.status === 'warning';
     item.status = 'running';
     item.error = null;
     this.emit();
@@ -1671,7 +1834,12 @@ export class BatchRunner {
       this.emit();
     }
 
-    item.stage = 'Starting OpenRouter STT...';
+    const isRetranscribe = Boolean(state?.transcript && state.transcript.words.length > 0);
+    const baseOverridesForStt = isRetranscribe
+      ? (state?.manualOverrides ?? []).filter((o) => o.reason !== 'filler')
+      : (state?.manualOverrides ?? []);
+
+    item.stage = isRetranscribe ? 'Re-transcribing via OpenRouter STT...' : 'Starting OpenRouter STT...';
     item.percent = 40;
     this.emit();
 
@@ -1682,7 +1850,7 @@ export class BatchRunner {
           totalDuration,
           vad,
           sttVadConfig,
-          state?.manualOverrides ?? [],
+          baseOverridesForStt,
           []
         )
       : undefined;
@@ -1701,7 +1869,9 @@ export class BatchRunner {
       { maxRetries: config.maxRetries, signal, keptIntervals: sttKeptIntervals }
     );
 
-    let manualOverrides = [...(state?.manualOverrides ?? [])];
+    let manualOverrides = isRetranscribe
+      ? (state?.manualOverrides ?? []).filter((o) => o.reason !== 'filler')
+      : [...(state?.manualOverrides ?? [])];
     let fillersCutCount = manualOverrides.filter(
       (o) => o.action === 'cut' && o.reason === 'filler'
     ).length;
@@ -1752,6 +1922,7 @@ export class BatchRunner {
     item.hasTranscript = item.cachedTranscript;
     item.transcriptText = extractTranscriptSearchText(transcript) || undefined;
     item.manualOverrideCount = manualOverrides.length;
+    item.wordEditCount = 0;
     item.fillersCutCount = fillersCutCount;
     item.keptSegmentCount = kept.length;
     item.trimmedDurationSec = trimmed;
@@ -1764,13 +1935,14 @@ export class BatchRunner {
     };
 
     // Keep item ready for Run Batch export (and mark edited if it was exported earlier)
-    if (item.outputs.length > 0) {
+    if (wasExported) {
       item.edited = true;
     }
     item.status = 'queued';
     item.percent = 0;
-    item.stage = `Transcribed (${transcript.words.length.toLocaleString()} words) · ready`;
-    item.log = `Transcribed ${transcript.words.length.toLocaleString()} words with ${transcript.model}${fillersCutCount ? ` (${fillersCutCount} fillers auto-cut)` : ''}. Double-click to edit transcript or click Run Batch to export.`;
+    const verb = isRetranscribe ? 'Re-transcribed' : 'Transcribed';
+    item.stage = `${verb} (${transcript.words.length.toLocaleString()} words) · ready`;
+    item.log = `${verb} ${transcript.words.length.toLocaleString()} words with ${transcript.model}${fillersCutCount ? ` (${fillersCutCount} fillers auto-cut)` : ''}. Double-click to edit transcript or click Run Batch to export.`;
     this.opts.onLog?.(`[STT] ${item.fileName}: ${transcript.words.length} words`);
   }
 
@@ -1780,6 +1952,7 @@ export class BatchRunner {
     maxWorkers: number,
     signal: AbortSignal
   ): Promise<void> {
+    this.editorSessionMeta.delete(item.id);
     item.status = 'running';
     item.error = null;
     item.outputs = [];

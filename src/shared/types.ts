@@ -277,6 +277,9 @@ export interface EditorSessionPayload {
   hasCustomVad: boolean;
   customVadConfig: VadConfig | null;
   projectPath: string | null;
+  isProject?: boolean;
+  hasExportedOutputs?: boolean;
+  initialEdited?: boolean;
 }
 
 export interface EditorSavePatch {

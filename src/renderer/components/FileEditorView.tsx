@@ -36,15 +36,20 @@ import {
   findPreviousKeptSegmentTime,
 } from '@shared/shortcuts';
 import {
+  buildWordCutOverrides,
   computeEffectiveKeptIntervals,
   computeTrimmedDuration,
+  editorStatesEqual,
   findNextKeptTime,
   formatClockTime,
+  hasCustomEditorEdits,
+  stringArraysEqual,
 } from '@shared/timelineEngine';
 import { WaveformCanvas, WaveformCanvasHandle } from './WaveformCanvas';
 import { VadControlsPanel } from './VadControlsPanel';
 import { TranscriptWorkspace, TranscriptWorkspaceHandle } from './TranscriptWorkspace';
 import { ExportModal } from './ExportModal';
+import { ConfirmDialogState, ConfirmModal } from './ConfirmModal';
 
 interface EditSnapshot {
   vadConfig: VadConfig;
@@ -135,7 +140,25 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
 
   const [undoStack, setUndoStack] = useState<EditSnapshot[]>([]);
   const [redoStack, setRedoStack] = useState<EditSnapshot[]>([]);
-  const [dirty, setDirty] = useState(false);
+  const hasPersistedChangesRef = useRef(false);
+
+  const initialEditable = useMemo(
+    () => ({
+      hasCustomVad: session.hasCustomVad,
+      vadConfig:
+        session.hasCustomVad && session.customVadConfig
+          ? { ...session.customVadConfig }
+          : { ...batchVadConfig },
+      manualOverrides: [...(session.manualOverrides ?? [])],
+      wordEdits: { ...(session.wordEdits ?? {}) },
+    }),
+    [session]
+  );
+
+  const initialFillerWords = useMemo(
+    () => (session.fillerWords?.length ? [...session.fillerWords] : [...settings.defaultFillerWords]),
+    [session]
+  );
 
   // Transcript UI
   const [viewMode, setViewMode] = useState<TranscriptViewMode>('inline');
@@ -159,6 +182,7 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
   // Transcribe / Export modal state
   const [transcribing, setTranscribing] = useState(false);
   const [transcribeProgress, setTranscribeProgress] = useState<TranscribeProgress | null>(null);
+  const [confirmDialog, setConfirmDialog] = useState<ConfirmDialogState | null>(null);
   const [showExportModal, setShowExportModal] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [exportProgress, setExportProgress] = useState<ExportProgress | null>(null);
@@ -210,10 +234,11 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
     setRedoStack([]);
     setSelectedWordIds(new Set());
     setRangeSelection(null);
+    setConfirmDialog(null);
     setExportResult(null);
     setExportError(null);
     setExportProgress(null);
-    setDirty(false);
+    hasPersistedChangesRef.current = false;
   }, [session.itemId]);
 
   // Subscribe to single-file transcribe & export progress streams
@@ -256,6 +281,39 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
     [keptIntervals, vadConfig.crossfadeMs]
   );
 
+  const differsFromOpen = useMemo(
+    () =>
+      !editorStatesEqual(
+        { hasCustomVad, vadConfig, manualOverrides, wordEdits },
+        initialEditable
+      ),
+    [hasCustomVad, vadConfig, manualOverrides, wordEdits, initialEditable]
+  );
+
+  const fillerWordsChanged = useMemo(
+    () => !stringArraysEqual(fillerWords, initialFillerWords),
+    [fillerWords, initialFillerWords]
+  );
+
+  const transcriptChanged = transcript !== session.transcript;
+
+  const hasAnyCustomEdits = hasCustomEditorEdits({
+    hasCustomVad,
+    manualOverrides,
+    wordEdits,
+  });
+
+  const isUnexportedBatchMedia = !session.isProject && !session.hasExportedOutputs;
+
+  const shouldMarkEdited =
+    !differsFromOpen && !transcriptChanged
+      ? Boolean(session.initialEdited)
+      : isUnexportedBatchMedia
+        ? hasAnyCustomEdits
+        : true;
+
+  const hasSessionChanges = differsFromOpen || fillerWordsChanged || transcriptChanged;
+
   // Build patch payload for persisting into BatchRunner
   const buildSavePatch = useCallback(
     (markEdited: boolean): EditorSavePatch => ({
@@ -288,17 +346,18 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
     ]
   );
 
-  const latestPatchRef = useRef<EditorSavePatch>(buildSavePatch(false));
-  latestPatchRef.current = buildSavePatch(dirty);
+  const latestPatchRef = useRef<EditorSavePatch>(buildSavePatch(shouldMarkEdited));
+  latestPatchRef.current = buildSavePatch(shouldMarkEdited);
 
-  // Debounced sync to BatchRunner whenever user makes edits
+  // Debounced sync to BatchRunner whenever edits change (including reverting back to baseline/batch)
   useEffect(() => {
-    if (!dirty) return;
+    if (!hasSessionChanges && !hasPersistedChangesRef.current) return;
     const t = window.setTimeout(() => {
-      onPersistState(buildSavePatch(true)).catch(() => {});
+      hasPersistedChangesRef.current = true;
+      onPersistState(buildSavePatch(shouldMarkEdited)).catch(() => {});
     }, 350);
     return () => window.clearTimeout(t);
-  }, [dirty, buildSavePatch, onPersistState]);
+  }, [hasSessionChanges, shouldMarkEdited, buildSavePatch, onPersistState]);
 
   const flushAndRun = useCallback(
     async (action: () => void) => {
@@ -332,12 +391,31 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
       };
       setUndoStack((prev) => [...prev.slice(-(MAX_UNDO - 1)), snap]);
       setRedoStack([]);
-      setDirty(true);
     },
     [vadConfig, hasCustomVad, manualOverrides, wordEdits]
   );
 
   const handleUndo = useCallback(() => {
+    if (vadCommitTimerRef.current) {
+      window.clearTimeout(vadCommitTimerRef.current);
+      vadCommitTimerRef.current = null;
+    }
+    if (pendingVadStartRef.current) {
+      const startSnap = pendingVadStartRef.current;
+      pendingVadStartRef.current = null;
+      setRedoStack((r) => [
+        ...r,
+        {
+          vadConfig: { ...vadConfig },
+          hasCustomVad,
+          manualOverrides: [...manualOverrides],
+          wordEdits: { ...wordEdits },
+        },
+      ]);
+      setVadConfig(startSnap.vadConfig);
+      setHasCustomVad(startSnap.hasCustomVad);
+      return;
+    }
     setUndoStack((prev) => {
       if (prev.length === 0) return prev;
       const last = prev[prev.length - 1];
@@ -354,12 +432,16 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
       setHasCustomVad(last.hasCustomVad);
       setManualOverrides(last.manualOverrides);
       setWordEdits(last.wordEdits);
-      setDirty(true);
       return prev.slice(0, -1);
     });
   }, [vadConfig, hasCustomVad, manualOverrides, wordEdits]);
 
   const handleRedo = useCallback(() => {
+    if (vadCommitTimerRef.current) {
+      window.clearTimeout(vadCommitTimerRef.current);
+      vadCommitTimerRef.current = null;
+    }
+    pendingVadStartRef.current = null;
     setRedoStack((prev) => {
       if (prev.length === 0) return prev;
       const next = prev[prev.length - 1];
@@ -376,7 +458,6 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
       setHasCustomVad(next.hasCustomVad);
       setManualOverrides(next.manualOverrides);
       setWordEdits(next.wordEdits);
-      setDirty(true);
       return prev.slice(0, -1);
     });
   }, [vadConfig, hasCustomVad, manualOverrides, wordEdits]);
@@ -389,7 +470,6 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
       }
       setVadConfig(next);
       setHasCustomVad(true);
-      setDirty(true);
       if (vadCommitTimerRef.current) {
         window.clearTimeout(vadCommitTimerRef.current);
       }
@@ -404,27 +484,84 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
   );
 
   const handleResetToBatchVad = useCallback(() => {
-    pushUndoSnapshot();
+    if (vadCommitTimerRef.current) {
+      window.clearTimeout(vadCommitTimerRef.current);
+      vadCommitTimerRef.current = null;
+    }
+    if (pendingVadStartRef.current) {
+      const startSnap = pendingVadStartRef.current;
+      pendingVadStartRef.current = null;
+      setUndoStack((prev) => [
+        ...prev.slice(-(MAX_UNDO - 2)),
+        {
+          vadConfig: { ...startSnap.vadConfig },
+          hasCustomVad: startSnap.hasCustomVad,
+          manualOverrides: [...manualOverrides],
+          wordEdits: { ...wordEdits },
+        },
+        {
+          vadConfig: { ...vadConfig },
+          hasCustomVad,
+          manualOverrides: [...manualOverrides],
+          wordEdits: { ...wordEdits },
+        },
+      ]);
+      setRedoStack([]);
+    } else {
+      pushUndoSnapshot();
+    }
     setHasCustomVad(false);
     setVadConfig({ ...batchVadConfig });
-    setDirty(true);
     showToast('Reset to inherit Batch default VAD settings.');
-  }, [batchVadConfig, pushUndoSnapshot, showToast]);
+  }, [batchVadConfig, hasCustomVad, manualOverrides, pushUndoSnapshot, showToast, vadConfig, wordEdits]);
 
   const handleApplyToBatchVad = useCallback(
     async (cfg: VadConfig) => {
+      if (vadCommitTimerRef.current) {
+        window.clearTimeout(vadCommitTimerRef.current);
+        vadCommitTimerRef.current = null;
+      }
+      pendingVadStartRef.current = null;
       await onApplyVadToBatch({ ...cfg });
       setHasCustomVad(false);
       setVadConfig({ ...cfg });
+      const nextDiffers = !editorStatesEqual(
+        { hasCustomVad: false, vadConfig: cfg, manualOverrides, wordEdits },
+        initialEditable
+      );
+      const nextHasCustom = hasCustomEditorEdits({
+        hasCustomVad: false,
+        manualOverrides,
+        wordEdits,
+      });
+      const nextMarkEdited =
+        !nextDiffers && !transcriptChanged
+          ? Boolean(session.initialEdited)
+          : isUnexportedBatchMedia
+            ? nextHasCustom
+            : true;
+      hasPersistedChangesRef.current = true;
       await onPersistState({
-        ...buildSavePatch(dirty),
+        ...buildSavePatch(nextMarkEdited),
         hasCustomVad: false,
         customVadConfig: null,
         effectiveVadConfig: { ...cfg },
+        markEdited: nextMarkEdited,
       });
       showToast('Applied VAD settings to Batch default (all inheriting files updated).');
     },
-    [buildSavePatch, dirty, onApplyVadToBatch, onPersistState, showToast]
+    [
+      buildSavePatch,
+      initialEditable,
+      isUnexportedBatchMedia,
+      manualOverrides,
+      onApplyVadToBatch,
+      onPersistState,
+      session.initialEdited,
+      showToast,
+      transcriptChanged,
+      wordEdits,
+    ]
   );
 
   // Manual timeline overrides
@@ -440,37 +577,16 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
   const handleCutWords = useCallback(
     (targetWords: WordToken[], reason: 'word' | 'search' | 'filler' = 'word') => {
       if (targetWords.length === 0) return;
-      const sorted = [...targetWords].sort((a, b) => a.start - b.start);
-      const groups: ManualOverride[] = [];
-      let curStart = sorted[0].start;
-      let curEnd = sorted[0].end;
-
-      for (let i = 1; i < sorted.length; i++) {
-        if (sorted[i].start - curEnd <= 0.35 && reason === 'word') {
-          curEnd = Math.max(curEnd, sorted[i].end);
-        } else {
-          groups.push({
-            id: makeId('cut'),
-            start: Math.max(0, curStart - 0.015),
-            end: Math.min(duration, curEnd + 0.015),
-            action: 'cut',
-            reason,
-          });
-          curStart = sorted[i].start;
-          curEnd = sorted[i].end;
-        }
-      }
-      groups.push({
-        id: makeId('cut'),
-        start: Math.max(0, curStart - 0.015),
-        end: Math.min(duration, curEnd + 0.015),
-        action: 'cut',
+      const groups = buildWordCutOverrides(
+        targetWords,
+        effectiveTranscript?.words ?? [],
+        duration,
         reason,
-      });
-
+        () => makeId('cut')
+      );
       appendOverrides(groups);
     },
-    [appendOverrides, duration]
+    [appendOverrides, duration, effectiveTranscript]
   );
 
   const handleKeepWords = useCallback(
@@ -535,10 +651,20 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
 
   const handleEditWordText = useCallback(
     (wordId: string, newText: string) => {
+      const origWord = transcript?.words.find((w) => w.id === wordId);
+      const currentText = wordEdits[wordId] ?? origWord?.text;
+      if (newText === currentText) return;
       pushUndoSnapshot();
-      setWordEdits((prev) => ({ ...prev, [wordId]: newText }));
+      setWordEdits((prev) => {
+        if (origWord && newText === origWord.text) {
+          const next = { ...prev };
+          delete next[wordId];
+          return next;
+        }
+        return { ...prev, [wordId]: newText };
+      });
     },
-    [pushUndoSnapshot]
+    [pushUndoSnapshot, transcript, wordEdits]
   );
 
   const handleClearOverrides = useCallback(() => {
@@ -547,19 +673,26 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
   }, [pushUndoSnapshot]);
 
   // Transcription via OpenRouter inside the editor
-  const handleStartTranscribe = useCallback(async () => {
+  const executeTranscribe = useCallback(async () => {
+    const isRetranscribe = Boolean(transcript && transcript.words.length > 0);
+    const nextOverrides = isRetranscribe
+      ? manualOverrides.filter((o) => o.reason !== 'filler')
+      : manualOverrides;
+
     setTranscribing(true);
     setTranscribeProgress({
       stage: 'chunking',
       chunkIndex: 1,
       totalChunks: 1,
       percent: 2,
-      message: 'Starting OpenRouter transcription...',
+      message: isRetranscribe
+        ? 'Re-transcribing via OpenRouter...'
+        : 'Starting OpenRouter transcription...',
     });
 
     try {
       const sttKeptIntervals = transcribeOptions.trimSilenceBeforeTranscribe
-        ? computeEffectiveKeptIntervals(duration, session.vad, vadConfig, manualOverrides, [])
+        ? computeEffectiveKeptIntervals(duration, session.vad, vadConfig, nextOverrides, [])
         : undefined;
       const result = await window.batchApi.transcribeInEditor({
         filePath: session.sourceFilePath,
@@ -570,13 +703,31 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
       });
       setTranscript(result);
       setWordEdits({});
-      setDirty(true);
-      await onPersistState({
-        ...buildSavePatch(true),
-        transcript: result,
+      setSelectedWordIds(new Set());
+      if (isRetranscribe && nextOverrides.length !== manualOverrides.length) {
+        setManualOverrides(nextOverrides);
+      }
+      if (isRetranscribe) {
+        setUndoStack((prev) => prev.map((s) => ({ ...s, wordEdits: {} })));
+        setRedoStack((prev) => prev.map((s) => ({ ...s, wordEdits: {} })));
+      }
+      const nextHasCustom = hasCustomEditorEdits({
+        hasCustomVad,
+        manualOverrides: nextOverrides,
         wordEdits: {},
       });
-      showToast(`Transcribed ${result.words.length} words (cached for batch export).`);
+      const nextMarkEdited = isUnexportedBatchMedia ? nextHasCustom : true;
+      hasPersistedChangesRef.current = true;
+      await onPersistState({
+        ...buildSavePatch(nextMarkEdited),
+        transcript: result,
+        manualOverrides: nextOverrides,
+        wordEdits: {},
+        markEdited: nextMarkEdited,
+      });
+      showToast(
+        `${isRetranscribe ? 'Re-transcribed' : 'Transcribed'} ${result.words.length} words (cached for batch export).`
+      );
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (/cancel/i.test(msg) || (err instanceof Error && err.name === 'AbortError')) {
@@ -589,15 +740,64 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
       setTranscribeProgress(null);
     }
   }, [
+    transcript,
     session.sourceFilePath,
     session.vad,
     duration,
+    hasCustomVad,
     vadConfig,
     manualOverrides,
     transcribeOptions,
+    isUnexportedBatchMedia,
     onPersistState,
     buildSavePatch,
     showToast,
+  ]);
+
+  const handleStartTranscribe = useCallback(() => {
+    if (transcribing) return;
+    if (transcript && transcript.words.length > 0) {
+      const selectedModel = models.find((m) => m.id === transcribeOptions.model);
+      const modelLabel = selectedModel?.name ?? transcribeOptions.model;
+      const ratePerMin = selectedModel?.pricingPerMinuteUsd ?? null;
+      const estCostText =
+        ratePerMin !== null && duration > 0
+          ? ` (~$${((duration / 60) * ratePerMin).toFixed(2)} est.)`
+          : '';
+      const wordEditCount = Object.keys(wordEdits).length;
+      const fillerCutCount = manualOverrides.filter(
+        (o) => o.action === 'cut' && o.reason === 'filler'
+      ).length;
+      const details: string[] = [];
+      if (wordEditCount > 0) {
+        details.push(`${wordEditCount} word typo fix${wordEditCount === 1 ? '' : 'es'}`);
+      }
+      if (fillerCutCount > 0) {
+        details.push(`${fillerCutCount} auto-cut filler${fillerCutCount === 1 ? '' : 's'}`);
+      }
+      setConfirmDialog({
+        title: 'Re-transcribe This File?',
+        message:
+          `Re-transcribe "${session.media.fileName}" using ${modelLabel}${estCostText}? ` +
+          `The current transcript` +
+          (details.length > 0 ? ` (including ${details.join(' and ')})` : '') +
+          ` will be replaced. Silero VAD settings and manual timeline cuts are preserved.`,
+        confirmLabel: 'Re-transcribe',
+        onConfirm: () => executeTranscribe(),
+      });
+      return;
+    }
+    void executeTranscribe();
+  }, [
+    transcribing,
+    transcript,
+    models,
+    transcribeOptions.model,
+    duration,
+    wordEdits,
+    manualOverrides,
+    session.media.fileName,
+    executeTranscribe,
   ]);
 
   const handleCancelTranscribe = useCallback(() => {
@@ -631,7 +831,7 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
       await window.batchApi.saveProject(targetPath, data);
       setProjectPath(targetPath);
       await onPersistState({
-        ...buildSavePatch(dirty),
+        ...buildSavePatch(shouldMarkEdited),
         projectPath: targetPath,
       });
       showToast(`Saved project to ${targetPath.split(/[\\/]/).pop()}.`);
@@ -651,7 +851,7 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
     transcribeOptions,
     onPersistState,
     buildSavePatch,
-    dirty,
+    shouldMarkEdited,
     showToast,
   ]);
 
@@ -708,6 +908,8 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
     audio.muted = isMuted;
   }, [playbackRate, volume, isMuted, session.itemId]);
 
+  const lastPreviewSeekRef = useRef<{ target: number; atMs: number } | null>(null);
+
   useEffect(() => {
     let rafId = 0;
     const tick = () => {
@@ -715,15 +917,33 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
       if (audio && !audio.paused) {
         let t = audio.currentTime;
         if (previewEditedRef.current) {
-          const nextKept = findNextKeptTime(t, keptRef.current);
-          if (nextKept === null) {
+          const kept = keptRef.current;
+          if (kept.length === 0) {
             audio.pause();
             setIsPlaying(false);
             return;
           }
-          if (nextKept > t + 0.025) {
-            audio.currentTime = nextKept;
-            t = nextKept;
+          // Look ahead by ~1 animation frame so we jump before overshooting into cut audio
+          const lookahead = Math.min(0.03, 0.018 * Math.max(1, audio.playbackRate));
+          const nextKept = findNextKeptTime(t, kept);
+          const upcomingKept = nextKept === t ? findNextKeptTime(t + lookahead, kept) : nextKept;
+          if (upcomingKept === null) {
+            audio.pause();
+            setIsPlaying(false);
+            return;
+          }
+          const target = nextKept !== t ? nextKept : upcomingKept > t + lookahead + 0.005 ? upcomingKept : null;
+          if (target !== null && target > t + 0.004) {
+            const now = performance.now();
+            const recentSameSeek =
+              lastPreviewSeekRef.current !== null &&
+              Math.abs(lastPreviewSeekRef.current.target - target) < 0.005 &&
+              now - lastPreviewSeekRef.current.atMs < 80;
+            if (!recentSameSeek) {
+              lastPreviewSeekRef.current = { target, atMs: now };
+              audio.currentTime = target;
+              t = target;
+            }
           }
         }
         setCurrentTime(t);
@@ -731,6 +951,7 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
       }
     };
     if (isPlaying) {
+      lastPreviewSeekRef.current = null;
       rafId = requestAnimationFrame(tick);
     }
     return () => cancelAnimationFrame(rafId);
@@ -741,12 +962,15 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
     if (!audio) return;
     if (audio.paused) {
       if (previewEdited) {
+        if (keptIntervals.length === 0) {
+          return;
+        }
         const nextKept = findNextKeptTime(audio.currentTime, keptIntervals);
         if (nextKept === null) {
-          const firstKept = keptIntervals[0]?.start ?? 0;
+          const firstKept = keptIntervals[0].start;
           audio.currentTime = firstKept;
           setCurrentTime(firstKept);
-        } else if (nextKept > audio.currentTime + 0.02) {
+        } else if (nextKept > audio.currentTime + 0.005) {
           audio.currentTime = nextKept;
           setCurrentTime(nextKept);
         }
@@ -866,6 +1090,7 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
     handleStartTranscribe,
     isSettingsOpen,
     isShortcutsOpen,
+    confirmDialog,
     showExportModal,
   ]);
 
@@ -889,7 +1114,7 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
       const target = e.target as HTMLElement | null;
       const hasCtrlOrMeta = e.ctrlKey || e.metaKey;
 
-      if (isSettingsOpen || isShortcutsOpen) return;
+      if (isSettingsOpen || isShortcutsOpen || confirmDialog) return;
 
       if (e.key === 'Escape') {
         if (showExportModal) {
@@ -1148,6 +1373,7 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
     effectiveTranscript,
     isSettingsOpen,
     isShortcutsOpen,
+    confirmDialog,
     showExportModal,
     exporting,
     showFillerDrawer,
@@ -1235,7 +1461,7 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
             <span className="file-pill-name">{session.media.fileName}</span>
             <span className="badge">{session.media.codec.toUpperCase()}</span>
             {hasCustomVad && <span className="badge badge-accent">Custom VAD</span>}
-            {dirty && <span className="badge badge-warning">Edited</span>}
+            {shouldMarkEdited && <span className="badge badge-warning">Edited</span>}
           </div>
 
           <div className="savings-pill">
@@ -1363,7 +1589,6 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
             onEditWordText={handleEditWordText}
             onFillerWordsChange={(next) => {
               setFillerWords(next);
-              setDirty(true);
             }}
             onUndo={handleUndo}
             onRedo={handleRedo}
@@ -1392,6 +1617,9 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
             });
           }}
         />
+      )}
+      {confirmDialog && (
+        <ConfirmModal dialog={confirmDialog} onClose={() => setConfirmDialog(null)} />
       )}
     </div>
   );

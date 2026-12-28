@@ -951,36 +951,64 @@ export default function App() {
   );
 
   const handleTranscribeAll = useCallback(
-    async (explicitItems?: BatchFileItem[]) => {
+    async (explicitItems?: BatchFileItem[], opts?: { force?: boolean }) => {
       if (snapshot.running) return;
       const targets = explicitItems ?? actionTargetItems;
-      const pending = targets.filter((i) => !i.hasTranscript);
-      if (pending.length === 0) {
-        showToast(
-          targets.length === snapshot.items.length
-            ? 'All queued files already have transcripts cached.'
-            : 'All selected files already have transcripts cached.'
-        );
-        return;
-      }
+      if (targets.length === 0) return;
+
+      const untranscribed = targets.filter((i) => !i.hasTranscript);
+      const effectiveForce = Boolean(opts?.force) || untranscribed.length === 0;
+      const runTargets = effectiveForce ? targets : untranscribed;
+      if (runTargets.length === 0) return;
+
       if (!settings.hasApiKey) {
         showToast('Add your OpenRouter API key in Settings to transcribe.', true);
         setShowSettingsModal(true);
         return;
       }
-      try {
-        await window.batchApi.transcribeAll(
-          {
-            ...config,
-            transcribeEnabled: true,
-          },
-          { itemIds: pending.map((i) => i.id) }
-        );
-      } catch (err) {
-        showToast(err instanceof Error ? err.message : String(err), true);
+
+      const executeTranscribe = async () => {
+        try {
+          await window.batchApi.transcribeAll(
+            {
+              ...config,
+              transcribeEnabled: true,
+            },
+            { itemIds: runTargets.map((i) => i.id), force: effectiveForce }
+          );
+        } catch (err) {
+          showToast(err instanceof Error ? err.message : String(err), true);
+        }
+      };
+
+      const alreadyTranscribedCount = runTargets.filter((i) => i.hasTranscript).length;
+      if (effectiveForce && alreadyTranscribedCount > 0) {
+        const selectedModel = models.find((m) => m.id === config.transcribeOptions.model);
+        const modelLabel = selectedModel?.name ?? config.transcribeOptions.model;
+        const ratePerMin = selectedModel?.pricingPerMinuteUsd ?? null;
+        const totalSec = runTargets.reduce((acc, i) => acc + i.durationSec, 0);
+        const estCostText =
+          ratePerMin !== null && totalSec > 0
+            ? ` (~$${((totalSec / 60) * ratePerMin).toFixed(2)} est.)`
+            : '';
+        const wordEditCount = runTargets.reduce((acc, i) => acc + i.wordEditCount, 0);
+        const fileWord = runTargets.length === 1 ? 'file' : 'files';
+        setConfirmDialog({
+          title: `Re-transcribe ${runTargets.length === 1 ? 'File' : `${runTargets.length} Files`}?`,
+          message:
+            `Re-transcribe ${runTargets.length} ${fileWord} using ${modelLabel}${estCostText}? ` +
+            `Existing cached transcripts` +
+            (wordEditCount > 0 ? `, ${wordEditCount} word typo fix${wordEditCount === 1 ? '' : 'es'},` : '') +
+            ` and auto-cut filler overrides will be replaced. Silero VAD cache and manual timeline cuts are preserved.`,
+          confirmLabel: 'Re-transcribe',
+          onConfirm: executeTranscribe,
+        });
+        return;
       }
+
+      await executeTranscribe();
     },
-    [actionTargetItems, config, settings.hasApiKey, showToast, snapshot.items.length, snapshot.running]
+    [actionTargetItems, config, models, settings.hasApiKey, showToast, snapshot.running]
   );
 
   const handleRemoveItems = useCallback(
@@ -1304,6 +1332,8 @@ export default function App() {
     const billableSec = untranscribedTargets.reduce((acc, i) => acc + i.durationSec, 0);
     const transcribeAllEstCost =
       ratePerMin !== null && billableSec > 0 ? (billableSec / 60) * ratePerMin : null;
+    const retranscribeAllEstCost =
+      ratePerMin !== null && totalDur > 0 ? (totalDur / 60) * ratePerMin : null;
     const estCost =
       config.transcribeEnabled && ratePerMin !== null
         ? (billableSec / 60) * ratePerMin
@@ -1335,6 +1365,8 @@ export default function App() {
       .reduce((acc, i) => acc + i.durationSec, 0);
     const selTranscribeEstCost =
       ratePerMin !== null && selBillableSec > 0 ? (selBillableSec / 60) * ratePerMin : null;
+    const selRetranscribeEstCost =
+      ratePerMin !== null && selTotalDur > 0 ? (selTotalDur / 60) * ratePerMin : null;
 
     return {
       targetCount: targets.length,
@@ -1342,6 +1374,7 @@ export default function App() {
       completedTargetCount,
       untranscribedTargetCount,
       transcribeAllEstCost,
+      retranscribeAllEstCost,
       totalDur,
       doneCount: done.length,
       skippedCount: skipped.length,
@@ -1364,6 +1397,7 @@ export default function App() {
         editedCount: selEditedCount,
         doneCount: selDoneCount,
         transcribeEstCost: selTranscribeEstCost,
+        retranscribeEstCost: selRetranscribeEstCost,
       },
     };
   }, [
@@ -2746,15 +2780,15 @@ export default function App() {
 
                 <button
                   className="btn btn-kept"
-                  disabled={
-                    snapshot.running ||
-                    snapshot.items.length === 0 ||
-                    stats.untranscribedTargetCount === 0
-                  }
+                  disabled={snapshot.running || snapshot.items.length === 0}
                   onClick={() => handleTranscribeAll()}
                   title={
                     stats.untranscribedTargetCount === 0 && stats.targetCount > 0
-                      ? 'All target files already have transcripts cached'
+                      ? `Re-transcribe ${stats.targetCount} ${isMultiSelect ? 'selected' : 'queued'} file(s) via ${stats.selectedModel?.name ?? config.transcribeOptions.model}` +
+                        (stats.retranscribeAllEstCost !== null
+                          ? ` (~$${stats.retranscribeAllEstCost.toFixed(2)} est.)`
+                          : '') +
+                        ', replacing existing cached transcripts'
                       : `Transcribe ${stats.untranscribedTargetCount} ${isMultiSelect ? 'selected' : 'queued'} file(s) via ${stats.selectedModel?.name ?? config.transcribeOptions.model}` +
                         (stats.transcribeAllEstCost !== null
                           ? ` (~$${stats.transcribeAllEstCost.toFixed(2)} est.)`
@@ -2762,11 +2796,19 @@ export default function App() {
                         ' without exporting audio yet'
                   }
                 >
-                  <Sparkles size={14} />
+                  {stats.untranscribedTargetCount === 0 && stats.targetCount > 0 ? (
+                    <RefreshCw size={14} />
+                  ) : (
+                    <Sparkles size={14} />
+                  )}
                   <span>
-                    {isMultiSelect
-                      ? `Transcribe Selected (${stats.untranscribedTargetCount})`
-                      : `Transcribe (${stats.untranscribedTargetCount})`}
+                    {stats.untranscribedTargetCount === 0 && stats.targetCount > 0
+                      ? isMultiSelect
+                        ? `Re-transcribe Selected (${stats.targetCount})`
+                        : `Re-transcribe (${stats.targetCount})`
+                      : isMultiSelect
+                        ? `Transcribe Selected (${stats.untranscribedTargetCount})`
+                        : `Transcribe (${stats.untranscribedTargetCount})`}
                   </span>
                 </button>
 
@@ -3504,6 +3546,24 @@ export default function App() {
                   </span>
                 </div>
                 <div className="row-gap">
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={snapshot.running}
+                    title={
+                      inspectedItem.hasTranscript
+                        ? `Re-transcribe ${inspectedItem.fileName} via ${stats.selectedModel?.name ?? config.transcribeOptions.model}`
+                        : `Transcribe ${inspectedItem.fileName} via ${stats.selectedModel?.name ?? config.transcribeOptions.model}`
+                    }
+                    onClick={() =>
+                      void handleTranscribeAll([inspectedItem], {
+                        force: inspectedItem.hasTranscript,
+                      })
+                    }
+                  >
+                    {inspectedItem.hasTranscript ? <RefreshCw size={12} /> : <Sparkles size={12} />}
+                    <span>{inspectedItem.hasTranscript ? 'Re-transcribe' : 'Transcribe'}</span>
+                  </button>
                   <div className="audition-pill">
                     <button
                       type="button"
@@ -3624,11 +3684,13 @@ export default function App() {
               running={snapshot.running}
               presets={allPresets}
               transcribeEstCost={stats.selectionSummary.transcribeEstCost}
+              retranscribeEstCost={stats.selectionSummary.retranscribeEstCost}
               onClose={() => setContextMenu(null)}
               onOpenEditor={(id) => void handleOpenInEditor(id)}
               onRunSelected={(items) => void handleRunBatch(items)}
               onAnalyzeVadSelected={(items) => void handleAnalyzeVad(items)}
               onTranscribeSelected={(items) => void handleTranscribeAll(items)}
+              onRetranscribeSelected={(items) => void handleTranscribeAll(items, { force: true })}
               onApplyFillerCuts={(items) => void handleApplyFillerCuts(items)}
               onOpenPhraseCut={(items) => setPhraseCutItems(items)}
               onApplyVadPreset={(items, preset) => void handleApplyVadPresetToItems(items, preset)}

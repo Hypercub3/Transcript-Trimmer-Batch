@@ -649,9 +649,13 @@ export const TranscriptWorkspace = forwardRef<TranscriptWorkspaceHandle, Transcr
               className="btn btn-primary"
               disabled={transcribing}
               onClick={onStartTranscribe}
-              title="Transcribe audio with OpenRouter (Ctrl+T)"
+              title={
+                transcript
+                  ? 'Re-transcribe audio with the selected OpenRouter model, replacing the current transcript (Ctrl+T)'
+                  : 'Transcribe audio with OpenRouter (Ctrl+T)'
+              }
             >
-              <Sparkles size={14} />
+              {transcript ? <RefreshCw size={14} /> : <Sparkles size={14} />}
               {transcribing
                 ? 'Transcribing...'
                 : transcript

@@ -74,7 +74,7 @@ export interface BatchElectronApi {
   ) => Promise<BatchRunnerSnapshot>;
   transcribeAll: (
     config: BatchJobConfig,
-    opts?: { itemIds?: string[] }
+    opts?: { itemIds?: string[]; force?: boolean }
   ) => Promise<BatchRunnerSnapshot>;
   pauseBatch: () => Promise<BatchRunnerSnapshot>;
   resumeBatch: () => Promise<BatchRunnerSnapshot>;

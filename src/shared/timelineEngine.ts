@@ -26,6 +26,80 @@ export function vadConfigsEqual(a: VadConfig, b: VadConfig): boolean {
   );
 }
 
+export function manualOverridesEqual(
+  a: readonly ManualOverride[],
+  b: readonly ManualOverride[]
+): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const oa = a[i];
+    const ob = b[i];
+    if (
+      oa.start !== ob.start ||
+      oa.end !== ob.end ||
+      oa.action !== ob.action ||
+      oa.reason !== ob.reason
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function wordEditsEqual(
+  a: Readonly<Record<string, string>>,
+  b: Readonly<Record<string, string>>
+): boolean {
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  for (const k of keysA) {
+    if (a[k] !== b[k]) return false;
+  }
+  return true;
+}
+
+export function stringArraysEqual(
+  a: readonly string[],
+  b: readonly string[]
+): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+export interface EditorEditableState {
+  hasCustomVad: boolean;
+  vadConfig: VadConfig;
+  manualOverrides: readonly ManualOverride[];
+  wordEdits: Readonly<Record<string, string>>;
+}
+
+export function hasCustomEditorEdits(state: {
+  hasCustomVad: boolean;
+  manualOverrides: readonly ManualOverride[];
+  wordEdits: Readonly<Record<string, string>>;
+}): boolean {
+  return (
+    state.hasCustomVad ||
+    state.manualOverrides.length > 0 ||
+    Object.keys(state.wordEdits).length > 0
+  );
+}
+
+export function editorStatesEqual(
+  a: EditorEditableState,
+  b: EditorEditableState
+): boolean {
+  if (a.hasCustomVad !== b.hasCustomVad) return false;
+  if (a.hasCustomVad && !vadConfigsEqual(a.vadConfig, b.vadConfig)) return false;
+  if (!manualOverridesEqual(a.manualOverrides, b.manualOverrides)) return false;
+  if (!wordEditsEqual(a.wordEdits, b.wordEdits)) return false;
+  return true;
+}
+
 const EPSILON = 0.001; // 1 ms
 
 export function normalizeIntervals(
@@ -332,6 +406,86 @@ export function buildFillerWordOverrides(
   return { overrides, matchedWordCount: sortedMatched.length };
 }
 
+/**
+ * Build manual cut overrides for a set of transcript words.
+ * For manual word selections (`reason === 'word'`), bridges across any pause between
+ * consecutive selected words as long as there is no unselected word strictly between
+ * them in `allWords` (preventing un-cut pause slivers inside a deleted span).
+ */
+export function buildWordCutOverrides(
+  targetWords: readonly WordToken[],
+  allWords: readonly WordToken[],
+  totalDuration: number,
+  reason: 'word' | 'search' | 'filler' = 'word',
+  makeId: (index: number, startSec: number) => string = (idx, s) =>
+    `${reason}-${idx}-${Math.round(s * 1000)}`
+): ManualOverride[] {
+  if (targetWords.length === 0 || totalDuration <= 0) return [];
+
+  const sorted = [...targetWords].sort((a, b) => a.start - b.start || a.end - b.end);
+  const indexById = new Map<string, number>();
+  for (let i = 0; i < allWords.length; i++) {
+    indexById.set(allWords[i].id, i);
+  }
+
+  const groups: ManualOverride[] = [];
+  let curStart = sorted[0].start;
+  let curEnd = sorted[0].end;
+  let prevIdx = indexById.get(sorted[0].id);
+
+  for (let i = 1; i < sorted.length; i++) {
+    const w = sorted[i];
+    const currIdx = indexById.get(w.id);
+    const isContiguousInTranscript =
+      reason === 'word' &&
+      prevIdx !== undefined &&
+      currIdx !== undefined &&
+      currIdx === prevIdx + 1;
+    const isCloseWordGap = reason === 'word' && w.start - curEnd <= 0.35;
+    const isTouching = w.start - curEnd <= 0.03;
+
+    if (isContiguousInTranscript || isCloseWordGap || isTouching) {
+      curEnd = Math.max(curEnd, w.end);
+    } else {
+      groups.push({
+        id: makeId(groups.length, curStart),
+        start: Math.max(0, curStart - 0.015),
+        end: Math.min(totalDuration, curEnd + 0.015),
+        action: 'cut',
+        reason,
+      });
+      curStart = w.start;
+      curEnd = w.end;
+    }
+    prevIdx = currIdx;
+  }
+
+  groups.push({
+    id: makeId(groups.length, curStart),
+    start: Math.max(0, curStart - 0.015),
+    end: Math.min(totalDuration, curEnd + 0.015),
+    action: 'cut',
+    reason,
+  });
+
+  return groups;
+}
+
+const CUT_ADJACENCY_TOLERANCE_SEC = 0.025;
+const MIN_CUT_REMNANT_SEC = 0.05;
+
+function intervalTouchesAny(iv: TimeInterval, cuts: readonly TimeInterval[]): boolean {
+  for (const c of cuts) {
+    if (
+      Math.abs(iv.end - c.start) <= CUT_ADJACENCY_TOLERANCE_SEC ||
+      Math.abs(iv.start - c.end) <= CUT_ADJACENCY_TOLERANCE_SEC
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function computeEffectiveKeptIntervals(
   totalDuration: number,
   vad: VadAnalysisData | null,
@@ -352,15 +506,73 @@ export function computeEffectiveKeptIntervals(
     }
   }
 
+  let explicitKeeps: TimeInterval[] = [];
+  let textCutIntervals: TimeInterval[] = [];
+  let otherCutIntervals: TimeInterval[] = [];
+
   for (const ov of manualOverrides) {
+    const iv = { start: ov.start, end: ov.end };
     if (ov.action === 'keep') {
-      kept = unionInterval(kept, { start: ov.start, end: ov.end }, totalDuration);
+      kept = unionInterval(kept, iv, totalDuration);
+      explicitKeeps = unionInterval(explicitKeeps, iv, totalDuration);
+      textCutIntervals = subtractInterval(textCutIntervals, iv, totalDuration);
+      otherCutIntervals = subtractInterval(otherCutIntervals, iv, totalDuration);
     } else {
-      kept = subtractInterval(kept, { start: ov.start, end: ov.end }, totalDuration);
+      kept = subtractInterval(kept, iv, totalDuration);
+      explicitKeeps = subtractInterval(explicitKeeps, iv, totalDuration);
+      if (TEXT_DELETE_REASONS.has(ov.reason)) {
+        textCutIntervals = unionInterval(textCutIntervals, iv, totalDuration);
+      } else {
+        otherCutIntervals = unionInterval(otherCutIntervals, iv, totalDuration);
+      }
     }
   }
 
-  return normalizeIntervals(kept, totalDuration, 0.002, 0.01);
+  const normalized = normalizeIntervals(kept, totalDuration, 0.002, 0.01);
+  if (normalized.length === 0 || (textCutIntervals.length === 0 && otherCutIntervals.length === 0)) {
+    return normalized;
+  }
+
+  // Prune orphan audio slivers left behind at cut boundaries (e.g., VAD pre/post padding
+  // or short wordless gaps adjacent to deleted words) that otherwise sound like clicks/clips.
+  const prePadSec = Math.max(0, config.prePadMs) / 1000;
+  const postPadSec = Math.max(0, config.postPadMs) / 1000;
+  const minSilenceSec = Math.max(0, config.minSilenceMs) / 1000;
+  const minSpeechSec = Math.max(0, config.minSpeechMs) / 1000;
+  const maxTextOrphanSec = Math.max(minSilenceSec, prePadSec + postPadSec, minSpeechSec) + 0.35;
+
+  const survivingWords =
+    words.length > 0
+      ? words.filter((w) => getIntervalCutRatio(w.start, w.end, normalized) < 0.5)
+      : [];
+
+  return normalized.filter((iv) => {
+    if (explicitKeeps.length > 0 && getIntervalOverlapRatio(iv.start, iv.end, explicitKeeps) > 0.01) {
+      return true;
+    }
+
+    const touchesTextCut = textCutIntervals.length > 0 && intervalTouchesAny(iv, textCutIntervals);
+    const touchesOtherCut = otherCutIntervals.length > 0 && intervalTouchesAny(iv, otherCutIntervals);
+    if (!touchesTextCut && !touchesOtherCut) {
+      return true;
+    }
+
+    const containsSurvivingWord =
+      survivingWords.length > 0 &&
+      survivingWords.some((w) => Math.min(iv.end, w.end) - Math.max(iv.start, w.start) > EPSILON);
+    if (containsSurvivingWord) {
+      return true;
+    }
+
+    const len = iv.end - iv.start;
+    if (touchesTextCut && words.length > 0 && len <= maxTextOrphanSec) {
+      return false;
+    }
+    if (len < MIN_CUT_REMNANT_SEC) {
+      return false;
+    }
+    return true;
+  });
 }
 
 export function getIntervalOverlapRatio(
