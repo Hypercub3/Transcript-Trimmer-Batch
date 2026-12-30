@@ -17,6 +17,7 @@ import {
   EditorSessionPayload,
   ExportOptions,
   ExportProgress,
+  ExportResult,
   ManualOverride,
   OpenRouterSttModel,
   ProjectFileData,
@@ -198,7 +199,10 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
   const [showExportModal, setShowExportModal] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [exportProgress, setExportProgress] = useState<ExportProgress | null>(null);
+  const [exportResult, setExportResult] = useState<ExportResult | null>(null);
   const [exportError, setExportError] = useState<string | null>(null);
+  const autoCloseOnCompleteRef = useRef(singleExportPrefs.autoCloseOnComplete ?? true);
+  autoCloseOnCompleteRef.current = singleExportPrefs.autoCloseOnComplete ?? true;
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const waveformRef = useRef<WaveformCanvasHandle | null>(null);
@@ -249,6 +253,7 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
     setSelectedWordIds(new Set());
     setRangeSelection(null);
     setConfirmDialog(null);
+    setExportResult(null);
     setExportError(null);
     setExportProgress(null);
     hasPersistedChangesRef.current = false;
@@ -964,6 +969,7 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
 
       setExporting(true);
       setExportError(null);
+      setExportResult(null);
       setExportProgress({ percent: 1, message: 'Starting FFmpeg export...' });
 
       try {
@@ -973,24 +979,28 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
           options: { ...opts, outputPath: outPath },
           transcript: effectiveTranscript,
         });
-        setShowExportModal(false);
-        const exportedFileName = res.audioPath.split(/[\\/]/).pop() || res.audioPath;
-        const transcriptNote =
-          res.transcriptPaths.length > 0
-            ? ` + ${res.transcriptPaths.length} transcript${res.transcriptPaths.length === 1 ? '' : 's'}`
-            : '';
-        showToast(
-          `Exported ${exportedFileName} (${formatClockTime(res.trimmedDuration)})${transcriptNote}.`,
-          false,
-          {
-            label: 'Show in Explorer',
-            onClick: () => {
-              window.batchApi.showInFolder(res.audioPath).then((openRes) => {
-                if (!openRes.opened && openRes.error) showToast(openRes.error, true);
-              });
-            },
-          }
-        );
+        if (autoCloseOnCompleteRef.current) {
+          setShowExportModal(false);
+          const exportedFileName = res.audioPath.split(/[\\/]/).pop() || res.audioPath;
+          const transcriptNote =
+            res.transcriptPaths.length > 0
+              ? ` + ${res.transcriptPaths.length} transcript${res.transcriptPaths.length === 1 ? '' : 's'}`
+              : '';
+          showToast(
+            `Exported ${exportedFileName} (${formatClockTime(res.trimmedDuration)})${transcriptNote}.`,
+            false,
+            {
+              label: 'Show in Explorer',
+              onClick: () => {
+                window.batchApi.showInFolder(res.audioPath).then((openRes) => {
+                  if (!openRes.opened && openRes.error) showToast(openRes.error, true);
+                });
+              },
+            }
+          );
+        } else {
+          setExportResult(res);
+        }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         if (/cancel/i.test(msg) || (err instanceof Error && err.name === 'AbortError')) {
@@ -1169,6 +1179,7 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
           handleSaveProject();
           break;
         case 'export':
+          setExportResult(null);
           setExportError(null);
           setShowExportModal(true);
           break;
@@ -1665,6 +1676,7 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
           <button
             className="btn btn-primary"
             onClick={() => {
+              setExportResult(null);
               setExportError(null);
               setShowExportModal(true);
             }}
@@ -1796,11 +1808,17 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
           keptIntervals={keptIntervals}
           exporting={exporting}
           progress={exportProgress}
+          result={exportResult}
           error={exportError}
           onClose={() => setShowExportModal(false)}
           onPreferencesChange={onSaveSingleExportPrefs}
           onStartExport={handleStartExport}
           onCancelExport={handleCancelExport}
+          onShowInFolder={(p) => {
+            window.batchApi.showInFolder(p).then((res) => {
+              if (!res.opened && res.error) showToast(res.error, true);
+            });
+          }}
         />
       )}
       {confirmDialog && (

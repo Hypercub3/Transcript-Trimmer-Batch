@@ -1913,7 +1913,10 @@ export default function App() {
 
   const resolvedSingleExportPrefs: SingleExportPreferences = useMemo(() => {
     if (settings.lastSingleExportPrefs) {
-      return settings.lastSingleExportPrefs;
+      return {
+        ...settings.lastSingleExportPrefs,
+        autoCloseOnComplete: settings.lastSingleExportPrefs.autoCloseOnComplete ?? true,
+      };
     }
     return {
       format: config.audioFormat,
@@ -1922,6 +1925,7 @@ export default function App() {
       normalizeLoudness: config.normalizeLoudness,
       targetLufs: config.targetLufs,
       exportTranscripts: { ...config.exportTranscripts },
+      autoCloseOnComplete: true,
     };
   }, [
     settings.lastSingleExportPrefs,

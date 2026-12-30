@@ -142,6 +142,7 @@ export interface SingleExportPreferences {
   normalizeLoudness: boolean;
   targetLufs: number;
   exportTranscripts: ExportTranscriptFormats;
+  autoCloseOnComplete?: boolean;
 }
 
 export interface ExportProgress {
