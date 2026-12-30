@@ -104,11 +104,11 @@ export const RenameFileModal: React.FC<RenameFileModalProps> = ({
               Renames the file on disk in its current folder and keeps all cached VAD, transcript, and edit state.
             </div>
 
-            <div className="rename-input-row">
+            <div className="rename-input-capsule">
               <input
                 ref={inputRef}
                 type="text"
-                className="text-input rename-text-input"
+                className="rename-capsule-input"
                 value={value}
                 disabled={submitting}
                 onChange={(e) => {
@@ -118,7 +118,7 @@ export const RenameFileModal: React.FC<RenameFileModalProps> = ({
                 placeholder="Enter new file name"
                 aria-label="New file name"
               />
-              {ext && <span className="rename-ext-suffix mono">{ext}</span>}
+              {ext && <span className="rename-capsule-ext mono">{ext}</span>}
             </div>
 
             {errorMessage ? (
