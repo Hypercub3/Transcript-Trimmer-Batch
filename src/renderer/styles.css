@@ -121,6 +121,195 @@ body,
   gap: 8px;
 }
 
+/* Recent Files Dropdown */
+.recent-dropdown {
+  position: relative;
+  display: inline-flex;
+}
+
+.recent-trigger.active {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+}
+
+.recent-chevron {
+  color: var(--text-muted);
+  transition: transform 0.14s ease;
+}
+
+.recent-chevron.open {
+  transform: rotate(180deg);
+}
+
+.recent-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 1200;
+  width: 480px;
+  max-width: min(560px, calc(100vw - 24px));
+  padding: 5px;
+  border-radius: 9px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  user-select: none;
+}
+
+.recent-menu-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 8px 5px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+  border-bottom: 1px solid var(--border);
+  margin-bottom: 2px;
+}
+
+.recent-menu-count {
+  font-family: 'Cascadia Mono', Consolas, monospace;
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+.recent-menu-empty {
+  padding: 14px 10px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-muted);
+  text-align: center;
+}
+
+.recent-menu-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 400px;
+  overflow-y: auto;
+}
+
+.recent-menu-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  border-radius: 6px;
+}
+
+.recent-menu-row:hover {
+  background: var(--bg-hover);
+}
+
+.recent-menu-row.current {
+  background: var(--accent-soft);
+}
+
+.recent-menu-item {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 6px 8px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.recent-menu-icon {
+  margin-top: 2px;
+  flex-shrink: 0;
+  color: var(--text-muted);
+}
+
+.recent-menu-row.current .recent-menu-icon {
+  color: var(--accent);
+}
+
+.recent-menu-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.recent-menu-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.recent-menu-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.recent-current-tag {
+  flex-shrink: 0;
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 99px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  border: 1px solid rgba(99, 102, 241, 0.35);
+}
+
+.recent-menu-path {
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--text-muted);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+
+.recent-menu-meta {
+  font-size: 10.5px;
+  color: var(--text-secondary);
+}
+
+.recent-menu-remove {
+  flex-shrink: 0;
+  width: 22px;
+  height: 22px;
+  margin-right: 4px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-muted);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.12s, background 0.12s, color 0.12s;
+}
+
+.recent-menu-row:hover .recent-menu-remove,
+.recent-menu-remove:focus-visible {
+  opacity: 1;
+}
+
+.recent-menu-remove:hover {
+  background: var(--cut-soft);
+  color: var(--cut);
+}
+
 .brand {
   display: flex;
   align-items: center;
@@ -1446,6 +1635,7 @@ body,
   bottom: 16px;
   right: 16px;
   z-index: 70;
+  max-width: min(560px, calc(100vw - 32px));
   padding: 10px 14px;
   border-radius: 9px;
   background: var(--bg-elevated);
@@ -1456,6 +1646,18 @@ body,
   gap: 8px;
   font-size: 12.5px;
   font-weight: 500;
+}
+
+.toast-message {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.toast-action {
+  flex-shrink: 0;
+  margin-left: 4px;
 }
 
 .toast-err {

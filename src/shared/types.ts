@@ -305,6 +305,13 @@ export interface BatchRunnerSnapshot {
   items: BatchFileItem[];
 }
 
+export interface RenameItemResult {
+  item: BatchFileItem;
+  oldPath: string;
+  newPath: string;
+  snapshot: BatchRunnerSnapshot;
+}
+
 export type StartupBehavior = 'restore-prompt' | 'clean-canvas';
 
 export interface PersistedItemWorkState {
@@ -355,6 +362,15 @@ export interface PreviousBatchSessionSummary {
   sampleFileNames: string[];
 }
 
+export interface RecentProjectEntry {
+  filePath: string;
+  projectName: string;
+  lastOpenedAt: string;
+  fileCount?: number;
+}
+
+export const MAX_RECENT_PROJECTS = 15;
+
 export interface AppSettings {
   hasApiKey: boolean;
   apiKeySource: 'stored' | 'env' | 'none';
@@ -370,6 +386,7 @@ export interface AppSettings {
   autoAnalyzeVadOnAdd: boolean;
   lastBatchConfig?: Partial<BatchJobConfig>;
   lastSingleExportPrefs?: SingleExportPreferences;
+  recentProjects: RecentProjectEntry[];
 }
 
 export const SUPPORTED_MEDIA_EXTENSIONS = new Set([

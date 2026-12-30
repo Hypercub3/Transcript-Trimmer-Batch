@@ -84,6 +84,7 @@ import { CliModal } from './components/CliModal';
 import { ShortcutsModal } from './components/ShortcutsModal';
 import { ConfirmDialogState, ConfirmModal } from './components/ConfirmModal';
 import { FileEditorView } from './components/FileEditorView';
+import { RecentProjectsDropdown } from './components/RecentProjectsDropdown';
 
 type QueueFilter = QueueFilterTab;
 
@@ -164,6 +165,7 @@ export default function App() {
     theme: 'dark',
     startupBehavior: 'restore-prompt',
     autoAnalyzeVadOnAdd: false,
+    recentProjects: [],
   });
 
   // Startup previous-session restore prompt state
@@ -252,15 +254,22 @@ export default function App() {
     percent: number;
     message: string;
   } | null>(null);
-  const [toast, setToast] = useState<{ message: string; isError?: boolean } | null>(null);
+  const [toast, setToast] = useState<{
+    message: string;
+    isError?: boolean;
+    action?: { label: string; onClick: () => void };
+  } | null>(null);
 
-  const showToast = useCallback((message: string, isError = false) => {
-    setToast({ message, isError });
-  }, []);
+  const showToast = useCallback(
+    (message: string, isError = false, action?: { label: string; onClick: () => void }) => {
+      setToast({ message, isError, action });
+    },
+    []
+  );
 
   useEffect(() => {
     if (!toast) return;
-    const t = window.setTimeout(() => setToast(null), 4200);
+    const t = window.setTimeout(() => setToast(null), toast.action ? 6500 : 4200);
     return () => window.clearTimeout(t);
   }, [toast]);
 
@@ -623,6 +632,7 @@ export default function App() {
         skipNextDirtyMarkRef.current = true;
         setBatchProjectPath(res.filePath);
         setProjectDirty(false);
+        setSettings((prev) => ({ ...prev, recentProjects: res.recentProjects }));
         showToast(
           `Saved batch project "${res.projectName}.tbatch" (${res.fileCount} file${res.fileCount === 1 ? '' : 's'}, settings & edits).`
         );
@@ -632,6 +642,28 @@ export default function App() {
     },
     [batchProjectPath, config, showToast, snapshot.items.length]
   );
+
+  const handleRemoveRecentProject = useCallback(
+    async (filePath: string) => {
+      try {
+        const nextList = await window.batchApi.removeRecentProject(filePath);
+        setSettings((prev) => ({ ...prev, recentProjects: nextList }));
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), true);
+      }
+    },
+    [showToast]
+  );
+
+  const handleClearRecentProjects = useCallback(async () => {
+    try {
+      const nextList = await window.batchApi.clearRecentProjects();
+      setSettings((prev) => ({ ...prev, recentProjects: nextList }));
+      showToast('Cleared recent projects list.');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), true);
+    }
+  }, [showToast]);
 
   const loadBatchProjectNow = useCallback(
     async (filePath: string) => {
@@ -655,6 +687,7 @@ export default function App() {
         setBatchProjectPath(loaded.filePath);
         setProjectDirty(false);
         setDismissedRestore(true);
+        setSettings((prev) => ({ ...prev, recentProjects: loaded.recentProjects }));
         if (loaded.snapshot.items.length > 0) {
           const firstId = loaded.snapshot.items[0].id;
           setSelectedIds([firstId]);
@@ -670,10 +703,20 @@ export default function App() {
       } catch (err) {
         skipNextAutosaveRef.current = false;
         skipNextDirtyMarkRef.current = false;
-        showToast(err instanceof Error ? err.message : String(err), true);
+        const message = err instanceof Error ? err.message : String(err);
+        if (/not found|ENOENT/i.test(message)) {
+          showToast(message, true, {
+            label: 'Remove from Recent',
+            onClick: () => {
+              void handleRemoveRecentProject(filePath);
+            },
+          });
+        } else {
+          showToast(message, true);
+        }
       }
     },
-    [showToast]
+    [handleRemoveRecentProject, showToast]
   );
 
   const handleOpenBatchProjectFromPath = useCallback(
@@ -1953,6 +1996,21 @@ export default function App() {
             <FolderOpen size={13} />
             <span>Open</span>
           </button>
+
+          <RecentProjectsDropdown
+            recentProjects={settings.recentProjects}
+            currentProjectPath={batchProjectPath}
+            disabled={snapshot.running}
+            onOpenProject={(filePath) => {
+              void handleOpenBatchProjectFromPath(filePath);
+            }}
+            onRemoveProject={(filePath) => {
+              void handleRemoveRecentProject(filePath);
+            }}
+            onClearAll={() => {
+              void handleClearRecentProjects();
+            }}
+          />
 
           <button
             className="btn"
@@ -3820,8 +3878,26 @@ export default function App() {
 
       {toast && (
         <div className={`toast ${toast.isError ? 'toast-err' : ''}`}>
-          {toast.isError && <AlertTriangle size={14} />}
-          <span>{toast.message}</span>
+          {toast.isError ? (
+            <AlertTriangle size={14} style={{ flexShrink: 0 }} />
+          ) : toast.action ? (
+            <CheckCircle2 size={14} style={{ color: 'var(--kept)', flexShrink: 0 }} />
+          ) : null}
+          <span className="toast-message">{toast.message}</span>
+          {toast.action && (
+            <button
+              type="button"
+              className="btn btn-kept btn-sm toast-action"
+              onClick={() => {
+                const fn = toast.action?.onClick;
+                setToast(null);
+                fn?.();
+              }}
+            >
+              <FolderOpen size={12} />
+              {toast.action.label}
+            </button>
+          )}
         </div>
       )}
     </>

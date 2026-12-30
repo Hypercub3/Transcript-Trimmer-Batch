@@ -16,7 +16,6 @@ import {
   EditorSessionPayload,
   ExportOptions,
   ExportProgress,
-  ExportResult,
   ManualOverride,
   OpenRouterSttModel,
   ProjectFileData,
@@ -89,7 +88,11 @@ interface FileEditorViewProps {
   onPersistState: (patch: EditorSavePatch) => Promise<void>;
   onBackToQueue: () => void;
   onNavigateQueue: (direction: -1 | 1) => void;
-  showToast: (message: string, isError?: boolean) => void;
+  showToast: (
+    message: string,
+    isError?: boolean,
+    action?: { label: string; onClick: () => void }
+  ) => void;
 }
 
 export const FileEditorView: React.FC<FileEditorViewProps> = ({
@@ -186,7 +189,6 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
   const [showExportModal, setShowExportModal] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [exportProgress, setExportProgress] = useState<ExportProgress | null>(null);
-  const [exportResult, setExportResult] = useState<ExportResult | null>(null);
   const [exportError, setExportError] = useState<string | null>(null);
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
@@ -235,7 +237,6 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
     setSelectedWordIds(new Set());
     setRangeSelection(null);
     setConfirmDialog(null);
-    setExportResult(null);
     setExportError(null);
     setExportProgress(null);
     hasPersistedChangesRef.current = false;
@@ -864,7 +865,6 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
 
       setExporting(true);
       setExportError(null);
-      setExportResult(null);
       setExportProgress({ percent: 1, message: 'Starting FFmpeg export...' });
 
       try {
@@ -874,7 +874,24 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
           options: { ...opts, outputPath: outPath },
           transcript: effectiveTranscript,
         });
-        setExportResult(res);
+        setShowExportModal(false);
+        const exportedFileName = res.audioPath.split(/[\\/]/).pop() || res.audioPath;
+        const transcriptNote =
+          res.transcriptPaths.length > 0
+            ? ` + ${res.transcriptPaths.length} transcript${res.transcriptPaths.length === 1 ? '' : 's'}`
+            : '';
+        showToast(
+          `Exported ${exportedFileName} (${formatClockTime(res.trimmedDuration)})${transcriptNote}.`,
+          false,
+          {
+            label: 'Show in Explorer',
+            onClick: () => {
+              window.batchApi.showInFolder(res.audioPath).then((openRes) => {
+                if (!openRes.opened && openRes.error) showToast(openRes.error, true);
+              });
+            },
+          }
+        );
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         if (/cancel/i.test(msg) || (err instanceof Error && err.name === 'AbortError')) {
@@ -885,6 +902,7 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
         }
       } finally {
         setExporting(false);
+        setExportProgress(null);
       }
     },
     [session.media.fileName, session.sourceFilePath, keptIntervals, effectiveTranscript, showToast]
@@ -1044,7 +1062,6 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
           handleSaveProject();
           break;
         case 'export':
-          setExportResult(null);
           setExportError(null);
           setShowExportModal(true);
           break;
@@ -1473,7 +1490,6 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
           <button
             className="btn btn-primary"
             onClick={() => {
-              setExportResult(null);
               setExportError(null);
               setShowExportModal(true);
             }}
@@ -1605,17 +1621,11 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
           keptIntervals={keptIntervals}
           exporting={exporting}
           progress={exportProgress}
-          result={exportResult}
           error={exportError}
           onClose={() => setShowExportModal(false)}
           onPreferencesChange={onSaveSingleExportPrefs}
           onStartExport={handleStartExport}
           onCancelExport={handleCancelExport}
-          onShowInFolder={(p) => {
-            window.batchApi.showInFolder(p).then((res) => {
-              if (!res.opened && res.error) showToast(res.error, true);
-            });
-          }}
         />
       )}
       {confirmDialog && (

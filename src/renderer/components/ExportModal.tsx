@@ -1,10 +1,9 @@
 import React, { useMemo, useState } from 'react';
-import { CheckCircle2, Download, FolderOpen, Square, X } from 'lucide-react';
+import { Download, Square, X } from 'lucide-react';
 import {
   AudioExportFormat,
   ExportOptions,
   ExportProgress,
-  ExportResult,
   SingleExportPreferences,
   TimeInterval,
 } from '@shared/types';
@@ -18,13 +17,11 @@ interface ExportModalProps {
   keptIntervals: TimeInterval[];
   exporting: boolean;
   progress: ExportProgress | null;
-  result: ExportResult | null;
   error: string | null;
   onClose: () => void;
   onPreferencesChange?: (prefs: SingleExportPreferences) => void;
   onStartExport: (options: Omit<ExportOptions, 'outputPath'>) => void;
   onCancelExport?: () => void;
-  onShowInFolder: (filePath: string) => void;
 }
 
 export const ExportModal: React.FC<ExportModalProps> = ({
@@ -35,13 +32,11 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   keptIntervals,
   exporting,
   progress,
-  result,
   error,
   onClose,
   onPreferencesChange,
   onStartExport,
   onCancelExport,
-  onShowInFolder,
 }) => {
   const [format, setFormat] = useState<AudioExportFormat>(initialPreferences.format);
   const [bitrateKbps, setBitrateKbps] = useState(initialPreferences.bitrateKbps);
@@ -162,6 +157,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                   <select
                     className="select"
                     style={{ height: 26 }}
+                    disabled={exporting}
                     value={targetLufs}
                     onChange={(e) => setTargetLufs(Number(e.target.value))}
                   >
@@ -248,42 +244,6 @@ export const ExportModal: React.FC<ExportModalProps> = ({
               }}
             >
               {error}
-            </div>
-          )}
-
-          {result && (
-            <div
-              style={{
-                padding: '10px 12px',
-                borderRadius: 8,
-                background: 'var(--kept-soft)',
-                border: '1px solid rgba(16,185,129,0.35)',
-                display: 'flex',
-                flexDirection: 'column',
-                gap: 8,
-              }}
-            >
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6, color: 'var(--kept)', fontWeight: 600 }}>
-                <CheckCircle2 size={15} />
-                Export complete ({formatClockTime(result.trimmedDuration)})
-              </div>
-              <div style={{ fontSize: 11.5, wordBreak: 'break-all', color: 'var(--text-secondary)' }}>
-                Audio: {result.audioPath}
-                {result.transcriptPaths.length > 0 && (
-                  <div style={{ marginTop: 4 }}>
-                    Transcripts: {result.transcriptPaths.map((p) => p.split(/[\\/]/).pop()).join(', ')}
-                  </div>
-                )}
-              </div>
-              <div>
-                <button
-                  className="btn btn-kept btn-sm"
-                  onClick={() => onShowInFolder(result.audioPath)}
-                >
-                  <FolderOpen size={13} />
-                  Show in Explorer
-                </button>
-              </div>
             </div>
           )}
         </div>

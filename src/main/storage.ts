@@ -7,10 +7,16 @@ import {
   DEFAULT_FILLER_WORDS,
   PreviousBatchSessionData,
   PreviousBatchSessionSummary,
+  RecentProjectEntry,
   SingleExportPreferences,
   StartupBehavior,
   VadPreset,
 } from '../shared/types';
+import {
+  removeRecentProject,
+  sanitizeRecentProjects,
+  upsertRecentProject,
+} from '../shared/recentProjects';
 import { getFfmpegPath, getFfprobePath } from './ffmpeg';
 import { getPortableState } from './portable';
 import {
@@ -31,6 +37,7 @@ interface PersistedSettings {
   autoAnalyzeVadOnAdd: boolean;
   lastBatchConfig?: Partial<BatchJobConfig>;
   lastSingleExportPrefs?: SingleExportPreferences;
+  recentProjects: RecentProjectEntry[];
 }
 
 interface PersistedSecrets {
@@ -63,6 +70,7 @@ const DEFAULT_PERSISTED_SETTINGS: PersistedSettings = {
   theme: 'dark',
   startupBehavior: 'restore-prompt',
   autoAnalyzeVadOnAdd: false,
+  recentProjects: [],
 };
 
 export function loadPersistedSettings(): PersistedSettings {
@@ -82,14 +90,37 @@ export function loadPersistedSettings(): PersistedSettings {
     autoAnalyzeVadOnAdd: Boolean(loaded.autoAnalyzeVadOnAdd),
     lastBatchConfig: loaded.lastBatchConfig,
     lastSingleExportPrefs: loaded.lastSingleExportPrefs,
+    recentProjects: sanitizeRecentProjects(loaded.recentProjects),
   };
 }
 
 export function savePersistedSettings(patch: Partial<PersistedSettings>): PersistedSettings {
   const current = loadPersistedSettings();
   const next: PersistedSettings = { ...current, ...patch };
+  if (patch.recentProjects !== undefined) {
+    next.recentProjects = sanitizeRecentProjects(patch.recentProjects);
+  }
   writeJsonFile(getUserDataPath('settings.json'), next);
   return next;
+}
+
+export function recordRecentProject(entry: RecentProjectEntry): RecentProjectEntry[] {
+  const current = loadPersistedSettings();
+  const nextList = upsertRecentProject(current.recentProjects, entry);
+  savePersistedSettings({ recentProjects: nextList });
+  return nextList;
+}
+
+export function removeRecentProjectEntry(filePath: string): RecentProjectEntry[] {
+  const current = loadPersistedSettings();
+  const nextList = removeRecentProject(current.recentProjects, filePath);
+  savePersistedSettings({ recentProjects: nextList });
+  return nextList;
+}
+
+export function clearRecentProjects(): RecentProjectEntry[] {
+  savePersistedSettings({ recentProjects: [] });
+  return [];
 }
 
 export function getStoredApiKey(): { key: string | null; source: 'stored' | 'env' | 'none' } {
@@ -153,6 +184,7 @@ export function getAppSettings(): AppSettings {
     autoAnalyzeVadOnAdd: persisted.autoAnalyzeVadOnAdd,
     lastBatchConfig: persisted.lastBatchConfig,
     lastSingleExportPrefs: persisted.lastSingleExportPrefs,
+    recentProjects: persisted.recentProjects,
   };
 }
 

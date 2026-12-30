@@ -30,11 +30,14 @@ import {
 } from './projectFile';
 import {
   clearPreviousSession,
+  clearRecentProjects,
   getAppSettings,
   getPreviousSessionSummary,
   getStoredApiKey,
   loadPersistedSettings,
   loadPreviousSession,
+  recordRecentProject,
+  removeRecentProjectEntry,
   savePersistedSettings,
   savePreviousSession,
   savePreviousSessionSync,
@@ -703,34 +706,60 @@ function registerIpcHandlers(): void {
         workStates: exported.workStates,
       };
       await saveBatchProjectFile(params.filePath, data);
+      const recentProjects = recordRecentProject({
+        filePath: path.resolve(params.filePath),
+        projectName: data.projectName,
+        lastOpenedAt: data.savedAt,
+        fileCount: data.items.length,
+      });
       return {
         filePath: params.filePath,
         projectName: data.projectName,
         fileCount: data.items.length,
         savedAt: data.savedAt,
+        recentProjects,
       };
     }
   );
 
   ipcMain.handle('batchProject:load', async (_evt, filePath: string) => {
-    const loaded = await loadBatchProjectFile(filePath);
+    const resolvedPath = path.resolve(filePath);
+    if (!fs.existsSync(resolvedPath)) {
+      throw new Error(`Project file not found: ${resolvedPath}`);
+    }
+    const loaded = await loadBatchProjectFile(resolvedPath);
     const runner = getOrCreateRunner();
     const { snapshot, missingCount } = runner.restoreSessionData({
       version: 1,
       savedAt: loaded.savedAt,
-      projectPath: filePath,
+      projectPath: resolvedPath,
       config: loaded.config,
       items: loaded.items,
       workStates: loaded.workStates,
     });
+    const recentProjects = recordRecentProject({
+      filePath: resolvedPath,
+      projectName: loaded.projectName,
+      lastOpenedAt: new Date().toISOString(),
+      fileCount: loaded.items.length,
+    });
     return {
-      filePath,
+      filePath: resolvedPath,
       projectName: loaded.projectName,
       savedAt: loaded.savedAt,
       config: loaded.config,
       snapshot,
       missingCount,
+      recentProjects,
     };
+  });
+
+  ipcMain.handle('recentProjects:remove', (_evt, filePath: string) => {
+    return removeRecentProjectEntry(filePath);
+  });
+
+  ipcMain.handle('recentProjects:clear', () => {
+    return clearRecentProjects();
   });
 
   // Embedded single-file Editor IPC handlers

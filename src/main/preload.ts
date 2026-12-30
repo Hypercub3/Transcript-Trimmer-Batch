@@ -11,6 +11,7 @@ import {
   OpenRouterSttModel,
   PreviousBatchSessionSummary,
   ProjectFileData,
+  RecentProjectEntry,
   SingleExportPreferences,
   StartupBehavior,
   TimeInterval,
@@ -104,6 +105,7 @@ export interface BatchElectronApi {
     projectName: string;
     fileCount: number;
     savedAt: string;
+    recentProjects: RecentProjectEntry[];
   }>;
   loadBatchProject: (filePath: string) => Promise<{
     filePath: string;
@@ -112,7 +114,10 @@ export interface BatchElectronApi {
     config: BatchJobConfig;
     snapshot: BatchRunnerSnapshot;
     missingCount: number;
+    recentProjects: RecentProjectEntry[];
   }>;
+  removeRecentProject: (filePath: string) => Promise<RecentProjectEntry[]>;
+  clearRecentProjects: () => Promise<RecentProjectEntry[]>;
   // Embedded single-file Editor APIs
   openItemInEditor: (itemId: string) => Promise<EditorSessionPayload>;
   saveEditorState: (patch: EditorSavePatch) => Promise<BatchRunnerSnapshot>;
@@ -212,6 +217,8 @@ const api: BatchElectronApi = {
   saveBatchProject: (filePath, config) =>
     ipcRenderer.invoke('batchProject:save', { filePath, config }),
   loadBatchProject: (filePath) => ipcRenderer.invoke('batchProject:load', filePath),
+  removeRecentProject: (filePath) => ipcRenderer.invoke('recentProjects:remove', filePath),
+  clearRecentProjects: () => ipcRenderer.invoke('recentProjects:clear'),
   openItemInEditor: (itemId) => ipcRenderer.invoke('editor:openItem', itemId),
   saveEditorState: (patch) => ipcRenderer.invoke('editor:saveState', patch),
   transcribeInEditor: (params) => ipcRenderer.invoke('editor:transcribe', params),
