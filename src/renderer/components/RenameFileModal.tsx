@@ -1,20 +1,21 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { FilePenLine, X } from 'lucide-react';
-import { BatchFileItem } from '@shared/types';
 import { splitFileName, validateRenamedFileName } from '@shared/fileRename';
 
 interface RenameFileModalProps {
-  item: BatchFileItem;
+  fileName: string;
+  filePath: string;
   onClose: () => void;
   onRename: (newName: string) => Promise<void>;
 }
 
 export const RenameFileModal: React.FC<RenameFileModalProps> = ({
-  item,
+  fileName,
+  filePath,
   onClose,
   onRename,
 }) => {
-  const { baseName, ext } = useMemo(() => splitFileName(item.fileName), [item.fileName]);
+  const { baseName, ext } = useMemo(() => splitFileName(fileName), [fileName]);
   const [value, setValue] = useState(baseName);
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
@@ -40,8 +41,8 @@ export const RenameFileModal: React.FC<RenameFileModalProps> = ({
   }, [onClose, submitting]);
 
   const validation = useMemo(
-    () => validateRenamedFileName(item.fileName, value),
-    [item.fileName, value]
+    () => validateRenamedFileName(fileName, value),
+    [fileName, value]
   );
 
   const errorMessage = submitError ?? (!validation.ok ? validation.error : null);
@@ -75,7 +76,7 @@ export const RenameFileModal: React.FC<RenameFileModalProps> = ({
     <div className="modal-backdrop" onClick={() => !submitting && onClose()}>
       <div
         className="modal-card"
-        style={{ maxWidth: 460 }}
+        style={{ width: 'min(600px, 92vw)', maxWidth: 600 }}
         role="dialog"
         aria-modal="true"
         aria-label="Rename File"
@@ -124,7 +125,7 @@ export const RenameFileModal: React.FC<RenameFileModalProps> = ({
               <div className="rename-error-text">{errorMessage}</div>
             ) : (
               <div className="muted-note mono" style={{ fontSize: 11, wordBreak: 'break-all' }}>
-                {item.filePath}
+                {filePath}
               </div>
             )}
           </div>

@@ -3835,7 +3835,8 @@ export default function App() {
 
           {renameModalItem && (
             <RenameFileModal
-              item={renameModalItem}
+              fileName={renameModalItem.fileName}
+              filePath={renameModalItem.filePath}
               onClose={() => setRenameModalItem(null)}
               onRename={(newName) => handleRenameItem(renameModalItem.id, newName)}
             />
