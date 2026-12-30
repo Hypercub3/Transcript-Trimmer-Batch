@@ -67,7 +67,9 @@ flowchart LR
 | --- | --- |
 | `src/shared/types.ts` | Canonical TypeScript interfaces for both batch and interactive editing (`VadConfig`, `ManualOverride`, `WordToken`, `TranscriptData`, `VadAnalysisData`, `WaveformData`, `ProjectFileData`, `BatchJobConfig`, `BatchFileItem`, `BatchProjectFileData`, `PreviousBatchSessionData`, `EditorSessionPayload`, `EditorSavePatch`, `AppSettings`), built-in VAD presets, default filler words, and default batch configuration. |
 | `src/shared/timelineEngine.ts` | Deterministic, pure-function timeline math shared by Main (batch/single export & filler cutting) and Renderer (live editor preview & CLI command preview). Includes `buildFillerWordOverrides`, `resolveBatchOutputPath`, and `buildCliCommandPreview`. |
-| `src/shared/queueTable.ts` | Natural numeric filename comparison (`Intl.Collator`), tri-state sort cycling (`asc` → `desc` → queue order), status priority ranking, and queue column width clamping/sanitization. |
+| `src/shared/queueTable.ts` | Natural numeric filename comparison (`Intl.Collator`), tri-state sort cycling (`asc` → `desc` → queue order), status priority ranking, in-place adjacent column resizing (`resizeAdjacentColumns`), and queue column width clamping/sanitization. |
+| `src/shared/fileRename.ts` | Windows filename validation, extension preservation, case-only rename handling, and safe rename path resolution shared by queue and editor rename workflows. |
+| `src/shared/recentProjects.ts` | Case- and slash-insensitive deduplication, 15-entry capping, removal, and sanitization for the recent `.tbatch` projects list. |
 | `src/shared/shortcuts.ts` | Centralized keyboard shortcut registry (`KEYBOARD_SHORTCUTS`), category/synonym search filtering (`filterShortcuts`), playback rate constants, segment jumping (`findPreviousKeptSegmentTime` / `findNextKeptSegmentTime`), and Preview-Edited-aware skip calculation (`computeSkipTargetTime`). |
 | `src/main/main.ts` | Electron lifecycle, Portable Mode initialization, headless `--batch` / `--help` CLI branch (exits without creating a window), BrowserWindow setup, native application menu, `ttrim-media://` byte-range protocol handler, startup file/folder/`.tbatch` loading, and all `ipcMain.handle` endpoints. |
 | `src/main/batchRunner.ts` | Core batch orchestrator (`BatchRunner`) and recursive file scanner (`scanInputPaths`). Manages parallel worker loops (`1–4`), pause/resume/cancel via `AbortController`, in-memory `ItemWorkState` checkpoints, per-file Custom VAD inheritance/overrides, interactive editor hydration (`loadItemForEditor`) and persistence (`saveEditorState`), `transcribeAll`, `.ttrim` prep/export pipelines, and session export/restore. |
@@ -81,13 +83,17 @@ flowchart LR
 | `src/main/projectFile.ts` | Async gzip-compressed JSON persistence for single-file `.ttrim` v1 projects (100% compatible with **Transcript Trimmer**) and full batch `.tbatch` / `.ttrim-batch` v1 project archives with atomic temp-file writes. |
 | `src/main/sessionStore.ts` | Automatic working-session persistence (`last-batch-session.json.gz` + lightweight `last-batch-session-meta.json`) with atomic async & synchronous (`beforeunload`) writes and startup missing-file detection. |
 | `src/main/storage.ts` | User preferences (`settings.json`), Windows DPAPI-encrypted OpenRouter API key (`secrets.json`), active portable storage metadata, and session-store wrappers. |
-| `src/renderer/App.tsx` | Top-level Batch Queue UI: workflow mode selector, Batch VAD sidebar, OpenRouter STT & output settings, live preflight cost telemetry, sortable/resizable queue table, File Inspector with mini cut-map, previous-session restore prompt, `.tbatch` save/open, drag-and-drop, and switching into `FileEditorView`. |
-| `src/renderer/components/FileEditorView.tsx` | Full integrated single-file editor (waveform, VAD sidebar with Batch inheritance banner, 3-mode transcript workspace, 60 fps RAF skip-cuts playback, 60-step Undo/Redo, single-file Export & Save `.ttrim`, Prev/Next queue navigation, and complete keyboard shortcuts). |
+| `src/renderer/App.tsx` | Top-level Batch Queue UI: streamlined collapsible Batch VAD, OpenRouter STT & output sidebar, live preflight cost telemetry, native multi-select sortable/resizable queue table, unified filename + transcript search with highlighted snippets, selection-aware File Inspector with mini cut-map & quick audio audition, Recent projects dropdown, previous-session restore prompt, `.tbatch` save/open, drag-and-drop, and switching into `FileEditorView`. |
+| `src/renderer/components/QueueContextMenu.tsx` | Right-click context menu consolidating single- and multi-file queue actions (Open in Editor, Run/Export, Analyze VAD Preview, Transcribe / Re-transcribe, Apply VAD Preset, Reset Custom VAD, Cut Filler Words, Find & Cut Phrase, Rename File, Reset Status, Show in Explorer, Remove). |
+| `src/renderer/components/RecentProjectsDropdown.tsx` | Toolbar dropdown next to **Open** showing up to 15 recently opened or saved `.tbatch` projects with active status, file counts, timestamps, wrapped folder paths, and one-click removal for missing entries. |
+| `src/renderer/components/RenameFileModal.tsx` | Wide theme-matched file rename modal with docked extension suffix used from both the queue (`F2` / context menu) and the interactive editor (pen icon / `Shift+F2` / `F2` with no word selected). |
+| `src/renderer/components/BatchPhraseCutModal.tsx` | Modal for finding and bulk-cutting matching words or phrases across multiple transcribed files in the queue. |
+| `src/renderer/components/FileEditorView.tsx` | Full integrated single-file editor (waveform, VAD sidebar with Batch inheritance banner, 3-mode transcript workspace, 60 fps RAF skip-cuts playback, 60-step Undo/Redo, re-transcription, file rename & Explorer reveal, single-file Export & Save `.ttrim`, Prev/Next queue navigation, and complete keyboard shortcuts). |
 | `src/renderer/components/MiniTimelineCanvas.tsx` | High-DPI per-file cut-map bar in the File Inspector showing kept segments (green), cut regions (rose/red), and auto/manual filler cuts (amber), or a progress bar prior to VAD completion. |
 | `src/renderer/components/WaveformCanvas.tsx` | Dual HTML5 canvases (main waveform + VAD overlay + threshold lines + draggable edges + Shift-drag selection, and minimap pan bar) plus transport, zoom, and mute/volume controls. |
 | `src/renderer/components/VadControlsPanel.tsx` | Editor VAD sidebar with the **Inheriting Batch VAD / Custom VAD Override** banner (`Reset to Batch` & `Apply to Batch`), granular sliders, built-in/custom preset management, transcript word-gap toggle, and live trim metrics. |
 | `src/renderer/components/TranscriptWorkspace.tsx` | OpenRouter STT toolbar, 3 view modes (`inline`, `clean`, `diff`) with `Show cuts / Hide cuts` strikethrough toggle, word drag/Shift selection, search + bulk cut, filler drawer, inline typo editor, and karaoke auto-scroll. |
-| `src/renderer/components/ExportModal.tsx` | Single-file export modal inside the editor (format, bitrate, crossfade, LUFS, re-timed transcripts, progress bar, Explorer reveal) with persisted single-export preferences. |
+| `src/renderer/components/ExportModal.tsx` | Single-file export modal inside the editor (format, bitrate, crossfade, LUFS, re-timed transcripts, progress bar, configurable **auto-close on completion** toggle with inline output summary / Explorer reveal) with persisted single-export preferences. |
 | `src/renderer/components/SettingsModal.tsx` | DPAPI API key entry/test, default filler words, **On Startup** session-restore behavior (`restore-prompt` vs. `clean-canvas`), Light/Dark theme selector, and FFmpeg/FFprobe/VAD pool/storage diagnostics. |
 | `src/renderer/components/CliModal.tsx` | Displays and copies a PowerShell command (`buildCliCommandPreview`) equivalent to the current GUI batch configuration (including named custom presets or granular custom VAD flags). |
 | `src/renderer/components/ShortcutsModal.tsx` | Searchable keyboard shortcuts reference modal (`?` / `Ctrl+/`) accessible from both the Batch Queue and Interactive Editor, grouped by category with live match counts. |
@@ -95,7 +101,7 @@ flowchart LR
 | `launcher/Launcher.cs` | Lightweight C# launcher compiled into both `Transcript Trimmer Batch.exe` (`/target:winexe` GUI launcher) and `ttrim-batch.exe` (`/target:exe /define:CONSOLE_CLI` synchronous console CLI wrapper with native stdout/stderr and exit codes). |
 | `scripts/` | Build, FFmpeg staging & release scripts (`build-electron.mjs`, `build-launcher.mjs`, `prepare-ffmpeg.mjs`, `build-release.mjs`, `dev.mjs`, `generate-icon.ps1`). |
 | `resources/` | Bundled `models/silero_vad.onnx` (~2.2 MB), multi-size Windows `icon.ico`, and gitignored `bin/` (`ffmpeg.exe`, `ffprobe.exe`) staged for releases. |
-| `tests/` | Vitest unit test suites (35 tests across 8 suites): `batchVadOverride.test.ts`, `cli.test.ts`, `openrouterAndCache.test.ts`, `portable.test.ts`, `queueTable.test.ts`, `sessionStore.test.ts`, `shortcuts.test.ts`, and `timelineEngine.test.ts`. |
+| `tests/` | Vitest unit test suites (63 tests across 11 suites): `batchVadOverride.test.ts`, `cli.test.ts`, `fileRename.test.ts`, `openrouterAndCache.test.ts`, `portable.test.ts`, `queueTable.test.ts`, `recentProjects.test.ts`, `retranscribe.test.ts`, `sessionStore.test.ts`, `shortcuts.test.ts`, and `timelineEngine.test.ts`. |
 
 ---
 
@@ -152,7 +158,8 @@ All timeline computations live in `src/shared/timelineEngine.ts` and operate on 
 3. **Chronological Manual Overrides**:
    - Replays `manualOverrides` in array order (`keep` → `unionInterval`; `cut` → `subtractInterval`).
    - Includes both interactive edits (`word`, `gap`, `waveform`, `search`) and automatic batch filler cuts (`buildFillerWordOverrides`, which matches both single filler words and multi-word phrases such as `"you know"` with `±15 ms` padding and `reason: 'filler'`).
-4. **Final Normalization**:
+4. **Orphan Sliver Pruning & Final Normalization**:
+   - Contiguous transcript word deletions (`buildWordCutOverrides`) bridge short inter-word pauses cleanly, and `computeEffectiveKeptIntervals` prunes wordless orphan VAD padding/slivers adjacent to word/filler/search cuts so cut boundaries do not leave behind audible clicks or blips.
    - Merges touching intervals within `2 ms` and removes slivers `< 10 ms`.
 
 ### Crossfade, Remapping & Output Naming
@@ -207,7 +214,8 @@ Searches in order for `ffmpeg.exe` / `ffprobe.exe`:
 - Infers `supportsWordTimestamps`, `supportsDiarization`, and numeric `pricingPerMinuteUsd` (used by the top-bar preflight cost estimator in `App.tsx`).
 - Sorts word-timestamp models first and falls back to 6 built-in STT models (`FALLBACK_STT_MODELS`) if unreachable.
 
-### Silence-Boundary Chunking & Retry Resilience
+### Silence-Boundary Chunking, Skip-Silence STT & Retry Resilience
+- **Optional Skip-Silence Pre-Trimming (`trimSilenceBeforeTranscribe` / `--trim-before-transcribe`):** When enabled, packs VAD-kept speech intervals with `250 ms` synthetic silence spacers into `~6`-minute STT chunks (skipping API calls if no speech is detected) and remaps returned word and segment timestamps back onto the original source timeline.
 - Files `<= 420s` upload as a single chunk; longer files split every `~360s` by searching a `±45s` window in `vad.probabilities` with a 7-frame moving average + small distance penalty (`0.02`) to choose the quietest pause.
 - Each chunk encodes to `16 kHz` mono `64 kbps` MP3 (`sliceAudioChunkForStt`).
 - **Upload & Fallback:** Sends `multipart/form-data` (`verbose_json`, `word` + `segment` timestamps, optional `language` and `diarize=true`, 90s timeout), falling back automatically to `application/json` base64 `input_audio` on HTTP `400`, `415`, or `422`.
@@ -219,7 +227,7 @@ Searches in order for `ffmpeg.exe` / `ffprobe.exe`:
 ## 8. Persistence, Security, `.ttrim`, `.tbatch` & Session Recovery
 
 Files stored under Electron's `app.getPath('userData')` (redirected in Portable Mode):
-- **`settings.json`**: Persists `customPresets`, `defaultFillerWords`, `lastModel`, `theme` (`'dark' | 'light'`), `startupBehavior` (`'restore-prompt' | 'clean-canvas'`), `lastBatchConfig`, and `lastSingleExportPrefs`.
+- **`settings.json`**: Persists `customPresets`, `defaultFillerWords`, `lastModel`, `theme` (`'dark' | 'light'`), `startupBehavior` (`'restore-prompt' | 'clean-canvas'`), `autoAnalyzeVadOnAdd`, `recentProjects` (up to 15 deduplicated `.tbatch` entries), `lastBatchConfig`, and `lastSingleExportPrefs` (including `autoCloseOnComplete`).
 - **`secrets.json`**: Stores the OpenRouter API key encrypted via Electron `safeStorage.encryptString` (**Windows DPAPI**) as `encryptedApiKeyBase64`, falling back to `plainApiKey` only if OS encryption is unavailable. Lookup order: CLI `--api-key` (headless only) → stored encrypted key → stored plain key → `process.env.OPENROUTER_API_KEY`.
 - **`last-batch-session.json.gz` & `last-batch-session-meta.json`**: Automatic session persistence (`sessionStore.ts`). `App.tsx` autosaves debounced every `1200 ms` while idle and flushes synchronously on `beforeunload`. The lightweight JSON metadata file lets startup render the Restore prompt and check missing source files without decompressing the full gzipped payload until the user clicks **Restore Previous Session**.
 
@@ -268,12 +276,13 @@ Exposed to the renderer via `contextBridge.exposeInMainWorld('batchApi', api)`.
 | Channel | Purpose |
 | --- | --- |
 | `dialog:pickFiles`, `dialog:pickFolders`, `dialog:pickOutputDir` | Native file/folder pickers for media, `.ttrim` projects, recursive folders, and output directory. |
-| `batch:getSnapshot`, `batch:addPaths`, `batch:removeItem`, `batch:removeSelected` | Inspect queue snapshot, scan/add paths, and remove items. |
-| `batch:setItemSelected`, `batch:setAllSelected`, `batch:clearCompleted`, `batch:clearAll` | Manage selection checkboxes and queue cleanup. |
-| `batch:resetFailed`, `batch:resetAll`, `batch:resetItemVad`, `batch:recomputeInherited` | Re-queue items, reset a file's Custom VAD back to Batch default, and recompute inherited cut-map previews. |
-| `batch:start`, `batch:transcribeAll`, `batch:pause`, `batch:resume`, `batch:cancel` | Execute batch workflows, pre-transcribe all selected files, and control active worker loops. |
+| `batch:getSnapshot`, `batch:addPaths`, `batch:removeItem`, `batch:removeSelected`, `batch:removeItems`, `batch:renameItem` | Inspect queue snapshot, scan/add paths, remove items, and safely rename files on disk while preserving cached work state and updating `ttrim-media://` tokens. |
+| `batch:setItemSelected`, `batch:setAllSelected`, `batch:clearCompleted`, `batch:clearAll` | Manage queue selection state and cleanup. |
+| `batch:resetFailed`, `batch:resetAll`, `batch:resetItems`, `batch:resetItemVad`, `batch:resetItemsVad`, `batch:applyCustomVad`, `batch:recomputeInherited` | Re-queue items, apply/reset per-file Custom VAD overrides, and recompute inherited cut-map previews. |
+| `batch:applyFillerCuts`, `batch:countPhraseMatches`, `batch:cutPhrase`, `batch:analyzeVad`, `queue:getAuditionUrl` | Batch filler/phrase cutting, local Silero VAD preview analysis without exporting, and quick queue audio audition. |
+| `batch:start`, `batch:transcribeAll`, `batch:pause`, `batch:resume`, `batch:cancel` | Execute batch workflows, transcribe or force re-transcribe selected files, and control active worker loops. |
 | `session:getPreviousSummary`, `session:restorePrevious`, `session:savePrevious`, `session:savePreviousSync`, `session:clearPrevious` | Query, restore, autosave (async & sync `beforeunload`), and clear the automatic previous-session store. |
-| `batchProject:saveDialog`, `batchProject:openDialog`, `batchProject:save`, `batchProject:load` | Save and reopen portable `.tbatch` batch projects. |
+| `batchProject:saveDialog`, `batchProject:openDialog`, `batchProject:save`, `batchProject:load`, `recentProjects:remove`, `recentProjects:clear` | Save and reopen portable `.tbatch` batch projects and manage the Recent projects history list. |
 | `editor:openItem`, `editor:saveState`, `editor:transcribe`, `editor:cancelTranscribe`, `editor:saveProjectDialog`, `editor:saveProject`, `editor:chooseExportPath`, `editor:runExport`, `editor:cancelExport` | Hydrate an item into the embedded single-file editor, persist edits back to `BatchRunner`, transcribe/cancel STT, save `.ttrim`, and export/cancel a single file. |
 | `openrouter:listModels` | Fetch live OpenRouter STT catalog (with built-in fallback). |
 | `settings:get`, `settings:setApiKey`, `settings:save` | Read/write app preferences and DPAPI-encrypted OpenRouter API key. |
@@ -316,10 +325,10 @@ Additionally, `window.batchApi.getPathForFile(file)` wraps Electron's `webUtils.
 | `npm run build:electron` | Bundles `src/main/main.ts`, `preload.ts`, and `vadWorker.ts` into `dist-electron/*.js` (CJS, Node 20 target, sourcemaps, externalizing `electron` & `onnxruntime-node`) via `esbuild`. |
 | `npm run build:renderer` | Builds the React frontend into `dist/` via Vite. |
 | `npm run build` | Runs `build:electron` and `build:renderer`. |
-| `npm run build:launcher` | Runs `scripts/build-launcher.mjs`: generates `resources/icon.ico` if missing (`scripts/generate-icon.ps1`) and compiles `launcher/Launcher.cs` into `Transcript Trimmer Batch.exe` using Windows `.NET Framework csc.exe`. |
+| `npm run build:launcher` | Runs `scripts/build-launcher.mjs`: generates `resources/icon.ico` if missing (`scripts/generate-icon.ps1`) and compiles `launcher/Launcher.cs` into both `Transcript Trimmer Batch.exe` (GUI) and `ttrim-batch.exe` (synchronous console CLI) using Windows `.NET Framework csc.exe`. |
 | `npm run prepare:ffmpeg` | Runs `scripts/prepare-ffmpeg.mjs`: stages standalone static Windows x64 `ffmpeg.exe` and `ffprobe.exe` into gitignored `resources/bin/` for offline release packaging. |
 | `npm start` | Runs `npm run build` then launches `electron .`. |
-| `npm test` | Executes the Vitest unit test suite (26 tests across 6 suites: `batchVadOverride`, `cli`, `portable`, `queueTable`, `sessionStore`, `timelineEngine`). |
+| `npm test` | Executes the Vitest unit test suite (63 tests across 11 suites). |
 | `npm run typecheck` | Runs TypeScript type checking (`tsc --noEmit`). |
-| `npm run dist:win` | Runs `scripts/build-release.mjs`: stages static FFmpeg, builds production bundles, runs `electron-builder --win nsis portable --x64` (bundling `resources/models`, `resources/bin`, `icon.ico` as `extraResources`, unpacking `vadWorker.js` + `onnxruntime-node`/`onnxruntime-common` from ASAR, and pruning non-win32/x64 ONNX binaries), assembles the zero-extraction Portable Folder + `.zip` with `portable.flag`, and writes `release/SHA256SUMS.txt`. |
+| `npm run dist:win` | Runs `scripts/build-release.mjs`: stages static FFmpeg, builds production bundles, runs `electron-builder --win nsis portable --x64` in a local temp staging directory (preventing cloud-sync EPERM/EBUSY locks), assembles the zero-extraction Portable Folder + `.zip` with `portable.flag`, and copies final release binaries plus `SHA256SUMS.txt` into `release/`. |
 | `npm run dist:portable` | Runs `scripts/build-release.mjs --portable-only` to generate the single-file portable `.exe`, portable folder/ZIP, and `SHA256SUMS.txt` without the NSIS installer. |

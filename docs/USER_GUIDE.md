@@ -69,28 +69,30 @@ Add recordings to the queue using any of these methods:
 
 On import, files are automatically deduplicated and probed in parallel with `ffprobe` (or parsed for `.ttrim` metadata) so total audio duration and estimated OpenRouter transcription cost appear immediately in the top bar before you start processing.
 
-### Filtering, Sorting & Resizing the Queue Table
-- **Checkboxes:** Toggle individual files or the header checkbox to control which items participate in **Run Batch**, **Transcribe All**, or **Remove Checked** (with confirmation for multi-file or edited removals).
-- **Filter Tabs & Search:** Filter the queue by `All`, `Active` (queued/running), `Done` (done/skipped), or `Issues` (warning/failed/cancelled), and narrow by filename or subfolder with **Filter filename...**. When a filter is active, **Prev / Next** inside the interactive editor steps through the filtered subset.
+### Selecting, Filtering, Sorting & Resizing the Queue Table
+- **Native Desktop Multi-Select & Context Menu:** Use `Click`, `Ctrl+Click`, `Shift+Click`, `Shift+↑/↓`, `Ctrl+A`, and `Delete` to select one or more queue rows. Right-click any selection to open the context menu (**Open in Editor**, **Run / Export**, **Analyze VAD Preview**, **Transcribe / Re-transcribe**, **Apply VAD Preset**, **Reset Custom VAD**, **Cut Filler Words**, **Find & Cut Phrase**, **Rename File**, **Reset Status**, **Show in Explorer**, and **Remove**).
+- **Filter Tabs & Unified Search:** Filter the queue by `All`, `Active` (queued/running), `Done` (done/skipped), or `Issues` (warning/failed/cancelled) with live counts, and search both **filenames/paths and transcript contents** in a single search box (surfacing highlighted transcript match snippets under matching rows). When a filter is active, **Prev / Next** inside the interactive editor steps through the filtered subset.
 - **Column Sorting:** Click **Source File**, **Duration**, **Stage / Progress**, or **Status** column headers to cycle **Ascending → Descending → Default Queue Order**. Filename sorting uses natural numeric ordering (`ep2.mp3` comes before `ep10.mp3`). Your sort order is remembered across restarts and also defines **Prev / Next** order inside the interactive editor.
-- **Column Resizing:** Drag any column header divider to resize columns. **Double-click** a divider to reset that column's width, or **`Shift` + Double-click** to reset all columns to defaults.
+- **Column Resizing:** Drag any column header divider to resize adjacent columns in-place without horizontal overflow (the default Duration column is widened so original-to-trimmed duration pairs fit cleanly). **Double-click** a divider to reset that column's width, or **`Shift` + Double-click** to reset all columns to defaults.
 - **Duration Previews:** Once VAD or editor edits are computed, the **Duration** column previews estimated trimmed length (`~MM:SS.t`) and savings percentage before export.
 - **Row Badges:**
   - `Transcript` — OpenRouter transcript is cached for editing and export.
   - `Custom VAD` — File uses its own pinned VAD settings rather than the Batch sidebar default.
-  - `Edited` — Modified in the interactive editor and queued to export on the next **Run Batch**.
+  - `Edited` — Modified in the interactive editor and queued to export on the next **Run Batch** (resetting or undoing edits back to baseline clears this badge cleanly).
 
 ---
 
-## 4. Choosing a Batch Workflow Mode
+## 4. Batch Workflows (GUI & Headless CLI)
 
-Select one of the three pipeline modes at the top of the left sidebar:
+In the desktop GUI, the streamlined sidebar focuses on **Trim & Export** and automatically handles mixed queues of raw audio/video files and `.ttrim` projects (importing `.ttrim` files with their saved cuts and custom VAD intact, and optionally saving companion `.ttrim` projects during export).
 
-| Mode | What It Does | Best For |
+In the headless CLI (`--batch`), you can select any of three pipeline modes via `--mode`:
+
+| CLI Mode | What It Does | Best For |
 | --- | --- | --- |
-| **1. Trim & Export** *(default)* | Runs local Silero VAD (+ optional OpenRouter STT, word-gap trimming, and automatic filler-word cutting) and renders trimmed audio + re-timed transcripts (+ optional companion `.ttrim` project). | End-to-end bulk processing of podcasts, lectures, courses, or voice memos. |
-| **2. Prep `.ttrim` Projects Only** | Pre-computes Silero VAD, high-resolution waveform peaks, and optional OpenRouter transcripts into `{name}.ttrim` files without rendering audio yet. | Overnight batch prep so every recording opens instantaneously for manual review in **Transcript Trimmer** or **Transcript Trimmer Batch**. |
-| **3. Batch Export `.ttrim` Files** | Bulk-renders already-edited `.ttrim` projects using each project's saved VAD parameters, manual cuts/keeps, and inline typo fixes. | Exporting a folder of reviewed `.ttrim` projects in one pass with consistent audio format and loudness settings. |
+| **`trim-export`** *(default)* | Runs local Silero VAD (+ optional OpenRouter STT, word-gap trimming, and automatic filler-word cutting) and renders trimmed audio + re-timed transcripts (+ optional companion `.ttrim` project). | End-to-end bulk processing of podcasts, lectures, courses, or voice memos. |
+| **`prep-ttrim`** | Pre-computes Silero VAD, high-resolution waveform peaks, and optional OpenRouter transcripts into `{name}.ttrim` files without rendering audio yet. | Overnight batch prep so every recording opens instantaneously for manual review in **Transcript Trimmer** or **Transcript Trimmer Batch**. |
+| **`export-ttrim`** | Bulk-renders already-edited `.ttrim` projects using each project's saved VAD parameters, manual cuts/keeps, and inline typo fixes. | Exporting a folder of reviewed `.ttrim` projects in one pass with consistent audio format and loudness settings. |
 
 ---
 
@@ -116,6 +118,7 @@ Enable **Also trim transcript word gaps** (requires OpenRouter transcription) to
 Check **Auto in Batch** in the **OpenRouter STT** panel to automatically transcribe untranscribed files during **Run Batch** (model, language, diarize, and filler-word settings remain editable even when off so you can configure **Transcribe All** anytime):
 - **STT Model:** Loaded live from OpenRouter (`GET /api/v1/audio/transcriptions/models`), sorted with `[Words]`-capable models first and showing per-minute pricing when published. Falls back to 6 built-in models if offline.
 - **Language & Diarize:** Leave `Auto-detect`, pick from 12 built-in languages, or choose **Custom code...** to enter any ISO-639-1 language code. Check **Diarize** to request speaker labels on supported models.
+- **Skip VAD-cut silence before transcription (`--trim-before-transcribe`):** Optional setting (off by default; available in the Batch sidebar, editor toolbar, Settings, and CLI) that packs VAD-kept speech with `250 ms` spacers before uploading to OpenRouter and remaps returned timestamps back onto the original timeline — reducing STT cost and silence hallucinations on recordings with heavy dead air.
 - **Auto-cut filler words:** Automatically cuts detected filler words and multi-word phrases (such as `um`, `uh`, `you know`) with `±15 ms` padding as non-destructive overrides. Click **Edit** inside the panel to customize project-specific filler words (persisted in `.tbatch`) without altering your global defaults in Settings.
 - **Preflight Cost Estimate:** The top bar continuously calculates `Est. OpenRouter: ~$X.XX` from untranscribed selected files and the chosen model's per-minute price (excluding already-cached transcripts, or displaying `100% Offline ($0.00)` when Auto in Batch is off).
 
@@ -137,19 +140,20 @@ Check **Auto in Batch** in the **OpenRouter STT** panel to automatically transcr
 
 ## 6. Running, Pausing, Retrying & Inspecting Batch Jobs
 
-- **Run Batch / Re-run Batch (`Ctrl+Enter`):** Processes all checked pending (`queued`, `failed`, or `cancelled`) items according to your selected Workflow Mode. When all checked items have already completed, the button switches to **Re-run Batch (N)** so you can re-process them with updated settings in one click.
-- **Transcribe All:** Runs local Silero VAD + OpenRouter STT across all checked items that do not yet have a cached transcript **without exporting audio yet**. Ideal when you want to batch-transcribe overnight, review/edit transcripts interactively in the morning, and then click **Run Batch** to export.
+- **Run Batch / Re-run Batch (`Ctrl+Enter`):** Processes pending (`queued`, `failed`, or `cancelled`) items in the queue (or right-click selected rows to run a subset). When all items have already completed, the button switches to **Re-run Batch (N)** so you can re-process them with updated settings in one click.
+- **Transcribe (N) & Re-transcribe:** Runs local Silero VAD + OpenRouter STT across untranscribed items **without exporting audio yet**. To re-transcribe already-transcribed files (for example, with a different model or with skip-silence enabled), right-click selected rows and choose **Re-transcribe File / Re-transcribe Selected** (preserves manual waveform cuts while refreshing the transcript and filler cuts).
+- **Analyze VAD Preview:** Right-click any selection to run local Silero VAD preview analysis without exporting audio so duration savings and cut maps populate immediately (you can also enable **Auto-analyze VAD when adding files** in Settings).
 - **Pause / Resume:** Pauses worker loops between items (letting in-flight jobs finish cleanly) so you can free CPU or resume later.
 - **Cancel:** Immediately aborts in-flight FFmpeg, Silero VAD, and OpenRouter requests.
 - **Retry Failed:** Appears whenever items fail or are cancelled. Re-queues failed items while preserving cached Silero VAD and transcripts so completed stages are never repeated.
 - **Clear Done / Reset Queue / Open Output:** Clean up finished rows, reset all items back to `queued` (with confirmation), or open the output folder directly in Windows Explorer.
 
-### File Inspector & Mini Cut-Map
-Click any row in the queue to inspect it in the bottom **File Inspector** (click the chevron in its header to collapse/expand for maximum queue height):
+### Selection-Aware File Inspector, Quick Audition & Mini Cut-Map
+Click any row in the queue to inspect it in the bottom **File Inspector** (click the chevron in its header to collapse/expand for maximum queue height; when multiple rows are selected, it switches to a compact **Selection Summary** showing combined duration, estimated savings, cached transcripts/cost, and VAD/status counts):
+- **Quick Audition (`Space`):** Press `Space` or click **Audition** to listen to the selected queue file directly without opening the full editor.
 - **Cut Map (`MiniTimelineCanvas`):** Visualizes kept speech (green), cut silence/regions (red), and cut filler words (amber) across the full file duration once VAD finishes.
 - **Generated Outputs:** Click any output filename chip to reveal that file directly in Windows Explorer.
 - **Pipeline Log & Diagnostics:** Displays probing details, VAD clip counts, savings percentages, `0s` speech warnings (files with zero speech detected log a warning and skip cleanly without stopping the batch), or full error messages.
-- **Quick Actions:** Click **Open in Editor**, **Reset VAD to Batch** (when the file has a Custom VAD override), or **Show in Explorer**.
 
 ---
 
@@ -157,10 +161,11 @@ Click any row in the queue to inspect it in the bottom **File Inspector** (click
 
 **Double-click** any row in the queue (or click **Edit** / **Open in Editor**) to open the full single-file interactive editor without leaving Transcript Trimmer Batch. Cached Silero VAD, waveforms, and transcripts load immediately; if a file hasn't been analyzed yet, Silero VAD runs once and caches back into the batch queue.
 
-### Editor Navigation & Auto-Sync
+### Editor Navigation, File Rename & Auto-Sync
 - **Back to Queue** returns to the batch table; **Prev / Next (`<` / `>`)** steps through the queue in your current sort order.
-- Every edit automatically syncs back to the batch queue (`350 ms` debounce + immediate flush on navigation), marks the file **Edited**, and queues it for your next **Run Batch** export.
-- You can also click **Save `.ttrim` (`Ctrl+S`)** or **Export (`Ctrl+E`)** directly from the editor top bar for immediate single-file output (your single-file export format/bitrate/LUFS preferences are remembered separately).
+- Click the **pen icon** next to the filename (or press `Shift+F2`, or `F2` with no word selected) to rename the file safely on disk via the wide Rename File modal while preserving all cached VAD, transcript, and playback state. Press `Ctrl+Shift+E` (or click the folder icon) to reveal the file in Windows Explorer.
+- Every edit automatically syncs back to the batch queue (`350 ms` debounce + immediate flush on navigation), marks the file **Edited**, and queues it for your next **Run Batch** export (undoing or resetting back to baseline clears the **Edited** badge automatically).
+- You can also click **Save `.ttrim` (`Ctrl+S`)** or **Export (`Ctrl+E`)** directly from the editor top bar for immediate single-file output. Single-file export remembers your format/bitrate/LUFS settings and includes a **Close dialog automatically when export finishes** toggle (on by default; uncheck to keep the dialog open with exported file paths and **Show in Explorer**).
 
 ### Interactive Waveform & Playback
 - **Visual Legend:** Green bars & boundary handles = kept segments; rose/red shading = cuts; blue curve (toggleable via `V`) = Silero VAD probability; dashed green/amber lines = Start/End thresholds.
@@ -199,7 +204,7 @@ Transcript Trimmer Batch makes it safe to mix global batch tuning with file-spec
 ### Portable Batch Projects (`.tbatch`)
 Save your entire working set at any time via **Save (`Ctrl+S`)** or **Save As… (`Ctrl+Shift+S`)** in the top bar (**File → Save Project / Save Batch Project As**):
 - Stores the full queue list, Batch workflow/VAD/STT/output configuration, and every file's cached Silero VAD analysis, waveform peaks, OpenRouter transcript, custom VAD override, manual cuts/keeps, and inline typo fixes in a single gzip-compressed `.tbatch` file.
-- Reopen anytime via **Open (`Ctrl+Alt+O`)**, dragging and dropping the `.tbatch` file onto the window, or dragging it onto `Transcript Trimmer Batch.exe` — zero re-analysis or re-transcription required.
+- Reopen anytime via **Open (`Ctrl+Alt+O`)**, the **Recent** dropdown next to **Open** (tracks up to 15 recently opened or saved `.tbatch` projects with paths, file counts, timestamps, and one-click stale entry removal), dragging and dropping the `.tbatch` file onto the window, or dragging it onto `Transcript Trimmer Batch.exe` — zero re-analysis or re-transcription required.
 - Click **New (`Ctrl+N`)** to clear the queue and start a fresh batch project.
 
 ### `.ttrim` Compatibility with Single-File Transcript Trimmer
@@ -250,6 +255,7 @@ Run headless jobs from PowerShell or Windows Task Scheduler with no GUI window �
 | `--model <model-id>` | `openai/whisper-large-v3-turbo` | OpenRouter STT model ID. |
 | `--language <code>` | `auto` | Language code hint (e.g., `en`, `es`, `fr`). |
 | `--diarize` | *(flag)* | Enable speaker diarization. |
+| `--trim-before-transcribe` | *(flag)* | Skip VAD-cut silence before uploading audio to STT (packs speech with 250 ms spacers and remaps timestamps). |
 | `--cut-fillers` / `--no-cut-fillers` | *(on by default when transcribing)* | Enable or disable automatic filler-word cutting. |
 | `--fillers <csv>` | *(default filler list)* | Comma-separated filler words or multi-word phrases (e.g. `"um,uh,you know"`). |
 | `--trim-word-gaps` | *(flag)* | Also trim inter-word transcript gaps exceeding Min Silence. |
@@ -296,9 +302,12 @@ Open **Settings (`Ctrl+,`)** to configure:
 | `Ctrl+S` | Save Batch Project (`.tbatch`) |
 | `Ctrl+Shift+S` | Save Batch Project As (`.tbatch`) |
 | `Ctrl+Enter` | Start / Resume Batch |
-| `↑` / `↓` | Move selection up / down in the Queue Table |
-| `Enter` | Open the highlighted queue row in the Interactive Editor |
-| `Space` | Check / uncheck the highlighted queue row |
+| `↑` / `↓` | Move selection up / down in the Queue Table (`Shift+↑/↓` extends multi-select) |
+| `Ctrl+A` | Select all visible rows in the Queue Table |
+| `Enter` | Open the selected queue row in the Interactive Editor |
+| `Space` | Quick audio audition of the selected queue row |
+| `F2` | Rename the selected queue file on disk |
+| `Delete` | Remove selected rows from the queue (does not delete files on disk) |
 | `Ctrl+Shift+C` | Show Headless CLI Equivalent modal |
 | `Ctrl+,` | Open Settings |
 | `Ctrl+Shift+L` | Toggle Light / Dark theme |
@@ -332,7 +341,9 @@ Press **`?`** or **`Ctrl+/`** (or click the **Keyboard** icon) in either the Que
 | --- | --- |
 | `Delete` / `Backspace` | Cut selected transcript words or Shift-dragged waveform range |
 | `R` | Restore / Keep selected transcript words or waveform range |
-| `F2` | Edit typo inline on the currently selected word |
+| `F2` | Edit typo inline on the currently selected word (or rename file if no word is selected) |
+| `Shift+F2` | Rename active file on disk (always opens Rename File modal in Editor) |
+| `Ctrl+Shift+E` | Show active file in Windows Explorer |
 | `Ctrl+Z` / `Ctrl+Y` (`Ctrl+Shift+Z`) | Undo / Redo (up to 60 snapshots) |
 | `Ctrl+F` | Focus transcript search box |
 | `D` | Show / Hide all cut words and filler words in Clean & Side-by-Side views |
