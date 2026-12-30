@@ -72,6 +72,7 @@ import {
   QueueSortState,
   RESIZABLE_COLUMN_IDS,
   ResizableColumnId,
+  resizeAdjacentColumns,
   sanitizeColumnWidths,
   sanitizeSortState,
   sortQueueItems,
@@ -362,13 +363,15 @@ export default function App() {
         if (el) {
           const measured = el.getBoundingClientRect().width;
           if (measured > 0) {
-            snapshotWidths[id] = clampColumnWidth(id, measured);
+            snapshotWidths[id] =
+              id === 'source'
+                ? Math.max(MIN_QUEUE_COLUMN_WIDTHS.source, Math.round(measured))
+                : clampColumnWidth(id, measured);
           }
         }
       }
 
       const startX = e.clientX;
-      const startWidth = snapshotWidths[colId];
       setColumnWidths(snapshotWidths);
       setResizingCol(colId);
 
@@ -379,11 +382,7 @@ export default function App() {
 
       const handlePointerMove = (moveEvent: PointerEvent) => {
         const deltaX = moveEvent.clientX - startX;
-        const nextWidth = clampColumnWidth(colId, startWidth + deltaX);
-        setColumnWidths((prev) => ({
-          ...(prev ?? snapshotWidths),
-          [colId]: nextWidth,
-        }));
+        setColumnWidths(resizeAdjacentColumns(snapshotWidths, colId, deltaX));
       };
 
       const cleanup = () => {
@@ -406,24 +405,16 @@ export default function App() {
 
   const handleResetColumnWidth = useCallback(
     (colId: ResizableColumnId, resetAll = false) => {
-      if (resetAll) {
+      if (resetAll || colId === 'source') {
         setColumnWidths(null);
         return;
       }
       setColumnWidths((prev) => {
         if (!prev) return null;
-        const next = { ...prev };
-        if (colId === 'source') {
-          const wrapWidth = tableWrapRef.current?.clientWidth ?? 0;
-          const othersWidth = next.duration + next.progress + next.status;
-          next.source = clampColumnWidth(
-            'source',
-            Math.max(DEFAULT_QUEUE_COLUMN_WIDTHS.source, wrapWidth - othersWidth)
-          );
-        } else {
-          next[colId] = DEFAULT_QUEUE_COLUMN_WIDTHS[colId];
-        }
-        return next;
+        return {
+          ...prev,
+          [colId]: DEFAULT_QUEUE_COLUMN_WIDTHS[colId],
+        };
       });
     },
     []
@@ -1525,24 +1516,12 @@ export default function App() {
     };
   }, [snapshot.items]);
 
-  const defaultMinTableWidth =
+  const activeColumnWidths = columnWidths ?? DEFAULT_QUEUE_COLUMN_WIDTHS;
+  const tableMinWidth =
     MIN_QUEUE_COLUMN_WIDTHS.source +
-    DEFAULT_QUEUE_COLUMN_WIDTHS.duration +
-    DEFAULT_QUEUE_COLUMN_WIDTHS.progress +
-    DEFAULT_QUEUE_COLUMN_WIDTHS.status;
-
-  const customMinTableWidth =
-    MIN_QUEUE_COLUMN_WIDTHS.source +
-    MIN_QUEUE_COLUMN_WIDTHS.duration +
-    MIN_QUEUE_COLUMN_WIDTHS.progress +
-    MIN_QUEUE_COLUMN_WIDTHS.status;
-
-  const totalCustomTableWidth = columnWidths
-    ? columnWidths.source +
-      columnWidths.duration +
-      columnWidths.progress +
-      columnWidths.status
-    : null;
+    activeColumnWidths.duration +
+    activeColumnWidths.progress +
+    activeColumnWidths.status;
 
   const getAriaSort = (field: QueueSortField): 'ascending' | 'descending' | 'none' => {
     if (!sortState || sortState.field !== field) return 'none';
@@ -3267,39 +3246,13 @@ export default function App() {
               <div className="table-wrap" ref={tableWrapRef}>
                 <table
                   className={`queue-table ${resizingCol ? 'is-resizing' : ''}`}
-                  style={
-                    totalCustomTableWidth !== null
-                      ? {
-                          width: `max(100%, ${totalCustomTableWidth}px)`,
-                          minWidth: customMinTableWidth,
-                        }
-                      : { width: '100%', minWidth: defaultMinTableWidth }
-                  }
+                  style={{ width: '100%', minWidth: tableMinWidth }}
                 >
                   <colgroup>
-                    <col style={columnWidths ? { width: columnWidths.source } : undefined} />
-                    <col
-                      style={{
-                        width: columnWidths
-                          ? columnWidths.duration
-                          : DEFAULT_QUEUE_COLUMN_WIDTHS.duration,
-                      }}
-                    />
-                    <col
-                      style={{
-                        width: columnWidths
-                          ? columnWidths.progress
-                          : DEFAULT_QUEUE_COLUMN_WIDTHS.progress,
-                      }}
-                    />
-                    <col
-                      style={{
-                        width: columnWidths
-                          ? columnWidths.status
-                          : DEFAULT_QUEUE_COLUMN_WIDTHS.status,
-                      }}
-                    />
-                    {columnWidths && <col />}
+                    <col />
+                    <col style={{ width: activeColumnWidths.duration }} />
+                    <col style={{ width: activeColumnWidths.progress }} />
+                    <col style={{ width: activeColumnWidths.status }} />
                   </colgroup>
                   <thead>
                     <tr>
@@ -3409,21 +3362,7 @@ export default function App() {
                           <span className="th-label">Status</span>
                           {renderSortIcon('status')}
                         </button>
-                        <div
-                          className="col-resize-handle"
-                          role="separator"
-                          aria-orientation="vertical"
-                          aria-label="Resize Status column"
-                          title="Drag to resize column (double-click to reset, Shift+double-click to reset all)"
-                          onPointerDown={(e) => handleResizeStart(e, 'status')}
-                          onDoubleClick={(e) => {
-                            e.stopPropagation();
-                            handleResetColumnWidth('status', e.shiftKey);
-                          }}
-                          onClick={(e) => e.stopPropagation()}
-                        />
                       </th>
-                      {columnWidths && <th className="th-spacer" aria-hidden="true" />}
                     </tr>
                   </thead>
                   <tbody>
@@ -3565,14 +3504,13 @@ export default function App() {
                               {item.status}
                             </span>
                           </td>
-                          {columnWidths && <td className="td-spacer" aria-hidden="true" />}
                         </tr>
                       );
                     })}
                     {filteredItems.length === 0 && (
                       <tr>
                         <td
-                          colSpan={columnWidths ? 5 : 4}
+                          colSpan={4}
                           style={{ textAlign: 'center', padding: 24, color: 'var(--text-muted)' }}
                         >
                           No queue items match the current filter.

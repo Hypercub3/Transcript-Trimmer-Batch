@@ -911,12 +911,6 @@ body,
   text-align: right;
 }
 
-.queue-table th.th-spacer,
-.queue-table td.td-spacer {
-  padding: 0;
-  pointer-events: none;
-}
-
 .th-sort-btn {
   width: 100%;
   height: 100%;
