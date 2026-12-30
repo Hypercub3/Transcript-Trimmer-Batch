@@ -12,6 +12,7 @@ import {
   PreviousBatchSessionSummary,
   ProjectFileData,
   RecentProjectEntry,
+  RenameItemResult,
   SingleExportPreferences,
   StartupBehavior,
   TimeInterval,
@@ -39,6 +40,7 @@ export interface BatchElectronApi {
   clearAll: () => Promise<BatchRunnerSnapshot>;
   removeSelected: () => Promise<BatchRunnerSnapshot>;
   removeItems: (itemIds: string[]) => Promise<BatchRunnerSnapshot>;
+  renameItem: (itemId: string, newName: string) => Promise<RenameItemResult>;
   resetFailed: () => Promise<{ count: number; snapshot: BatchRunnerSnapshot }>;
   resetAll: () => Promise<BatchRunnerSnapshot>;
   resetItems: (itemIds: string[]) => Promise<{ count: number; snapshot: BatchRunnerSnapshot }>;
@@ -180,6 +182,8 @@ const api: BatchElectronApi = {
   clearAll: () => ipcRenderer.invoke('batch:clearAll'),
   removeSelected: () => ipcRenderer.invoke('batch:removeSelected'),
   removeItems: (itemIds) => ipcRenderer.invoke('batch:removeItems', itemIds),
+  renameItem: (itemId, newName) =>
+    ipcRenderer.invoke('batch:renameItem', { itemId, newName }),
   resetFailed: () => ipcRenderer.invoke('batch:resetFailed'),
   resetAll: () => ipcRenderer.invoke('batch:resetAll'),
   resetItems: (itemIds) => ipcRenderer.invoke('batch:resetItems', itemIds),

@@ -17,6 +17,10 @@ describe('shortcuts registry & smart playback math', () => {
 
     const queueNav = filterShortcuts(KEYBOARD_SHORTCUTS, 'PageDown');
     expect(queueNav.some((s) => s.id === 'next-queue-file')).toBe(true);
+
+    const showInFolder = filterShortcuts(KEYBOARD_SHORTCUTS, 'Ctrl+Shift+E');
+    expect(showInFolder.some((s) => s.id === 'show-in-folder')).toBe(true);
+    expect(filterShortcuts(KEYBOARD_SHORTCUTS, 'explorer').some((s) => s.id === 'show-in-folder')).toBe(true);
   });
 
   it('jumps cleanly across kept segments in Preview Edited mode', () => {

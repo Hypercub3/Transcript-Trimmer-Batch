@@ -79,6 +79,15 @@ function registerPlaybackUrl(playbackFilePath: string): string {
   return `ttrim-media://media/${token}`;
 }
 
+function updateMediaTokenPath(oldPath: string, newPath: string): void {
+  const oldLower = oldPath.toLowerCase();
+  for (const [tok, p] of mediaTokenMap.entries()) {
+    if (p.toLowerCase() === oldLower) {
+      mediaTokenMap.set(tok, newPath);
+    }
+  }
+}
+
 function getMimeType(filePath: string): string {
   switch (path.extname(filePath).toLowerCase()) {
     case '.wav':
@@ -132,6 +141,17 @@ function buildAppMenu(): void {
         { label: 'Save Batch Project As (.tbatch)...', accelerator: 'CmdOrCtrl+Shift+S', click: () => sendMenuAction('save-batch-project-as') },
         { label: 'Restore Previous Session', click: () => sendMenuAction('restore-previous') },
         { type: 'separator' },
+        {
+          label: 'Rename File...',
+          accelerator: 'Shift+F2',
+          registerAccelerator: false,
+          click: () => sendMenuAction('rename-file'),
+        },
+        {
+          label: 'Show File in Folder',
+          accelerator: 'CmdOrCtrl+Shift+E',
+          click: () => sendMenuAction('show-in-folder'),
+        },
         { label: 'Export Active File...', accelerator: 'CmdOrCtrl+E', click: () => sendMenuAction('export') },
         { type: 'separator' },
         { label: 'Settings...', accelerator: 'CmdOrCtrl+,', click: () => sendMenuAction('settings') },
@@ -454,6 +474,18 @@ function registerIpcHandlers(): void {
     runner.removeItems(itemIds);
     return runner.getSnapshot();
   });
+
+  ipcMain.handle(
+    'batch:renameItem',
+    async (_evt, params: { itemId: string; newName: string }) => {
+      const runner = getOrCreateRunner();
+      const result = await runner.renameItem(params.itemId, params.newName);
+      if (result.oldPath !== result.newPath) {
+        updateMediaTokenPath(result.oldPath, result.newPath);
+      }
+      return result;
+    }
+  );
 
   ipcMain.handle('batch:resetItems', (_evt, itemIds: string[]) => {
     const runner = getOrCreateRunner();

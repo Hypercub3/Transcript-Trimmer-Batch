@@ -85,6 +85,7 @@ import { ShortcutsModal } from './components/ShortcutsModal';
 import { ConfirmDialogState, ConfirmModal } from './components/ConfirmModal';
 import { FileEditorView } from './components/FileEditorView';
 import { RecentProjectsDropdown } from './components/RecentProjectsDropdown';
+import { RenameFileModal } from './components/RenameFileModal';
 
 type QueueFilter = QueueFilterTab;
 
@@ -232,6 +233,7 @@ export default function App() {
     loadSidebarCollapsed()
   );
   const [phraseCutItems, setPhraseCutItems] = useState<BatchFileItem[] | null>(null);
+  const [renameModalItem, setRenameModalItem] = useState<BatchFileItem | null>(null);
   const auditionAudioRef = useRef<HTMLAudioElement | null>(null);
   const [auditionState, setAuditionState] = useState<{
     itemId: string;
@@ -860,6 +862,41 @@ export default function App() {
     setSnapshot(nextSnap);
   }, []);
 
+  const handleRenameItem = useCallback(
+    async (itemId: string, newName: string) => {
+      if (auditionState?.itemId === itemId) {
+        stopAudition();
+      }
+      const res = await window.batchApi.renameItem(itemId, newName);
+      setSnapshot(res.snapshot);
+      setActiveEditorSession((prev) => {
+        if (!prev || prev.itemId !== itemId) return prev;
+        if (res.item.isProject) {
+          return {
+            ...prev,
+            projectPath: res.newPath,
+          };
+        }
+        const playbackWasSource =
+          prev.media.playbackFilePath.toLowerCase() === res.oldPath.toLowerCase();
+        return {
+          ...prev,
+          sourceFilePath: res.newPath,
+          media: {
+            ...prev.media,
+            filePath: res.newPath,
+            fileName: res.item.fileName,
+            playbackFilePath: playbackWasSource ? res.newPath : prev.media.playbackFilePath,
+          },
+        };
+      });
+      if (res.oldPath !== res.newPath) {
+        showToast(`Renamed to "${res.item.fileName}".`);
+      }
+    },
+    [auditionState?.itemId, showToast, stopAudition]
+  );
+
   const handleApplyVadFromEditor = useCallback(
     async (nextVad: VadConfig) => {
       const matched = allPresets.find((p) => vadConfigsEqual(p.config, nextVad));
@@ -1281,6 +1318,16 @@ export default function App() {
         case 'restore-previous':
           if (!activeEditorSession) handleRestorePreviousSession();
           break;
+        case 'rename-file':
+          if (
+            !activeEditorSession &&
+            !snapshot.running &&
+            selectedItems.length === 1 &&
+            selectedItems[0].status !== 'running'
+          ) {
+            setRenameModalItem(selectedItems[0]);
+          }
+          break;
         case 'settings':
           setShowSettingsModal(true);
           break;
@@ -1313,7 +1360,9 @@ export default function App() {
     handleRunBatch,
     handleSaveBatchProject,
     handleTranscribeAll,
+    selectedItems,
     settings.theme,
+    snapshot.running,
   ]);
 
   // Global drag-and-drop (media, folders, .ttrim, or .tbatch project)
@@ -1597,7 +1646,8 @@ export default function App() {
         showCliModal ||
         showShortcutsModal ||
         confirmDialog ||
-        phraseCutItems
+        phraseCutItems ||
+        renameModalItem
       ) {
         return;
       }
@@ -1709,6 +1759,19 @@ export default function App() {
       }
 
       if (
+        e.key === 'F2' &&
+        !isInteractiveTarget &&
+        selectedItems.length <= 1 &&
+        inspectedItem &&
+        inspectedItem.status !== 'running' &&
+        !snapshot.running
+      ) {
+        e.preventDefault();
+        setRenameModalItem(inspectedItem);
+        return;
+      }
+
+      if (
         (e.key === 'Delete' || e.key === 'Backspace') &&
         !isInteractiveTarget &&
         selectedItems.length > 0 &&
@@ -1732,6 +1795,7 @@ export default function App() {
     inspectedItem,
     isMultiSelect,
     phraseCutItems,
+    renameModalItem,
     selectedIds.length,
     selectedItems,
     selectionAnchorId,
@@ -1950,6 +2014,7 @@ export default function App() {
           onDeletePreset={handleDeleteCustomPreset}
           onApplyVadToBatch={handleApplyVadFromEditor}
           onPersistState={handlePersistEditorState}
+          onRenameFile={(newName) => handleRenameItem(activeEditorSession.itemId, newName)}
           onBackToQueue={() => setActiveEditorSession(null)}
           onNavigateQueue={handleNavigateQueueInEditorFiltered}
           showToast={showToast}
@@ -3745,6 +3810,7 @@ export default function App() {
               retranscribeEstCost={stats.selectionSummary.retranscribeEstCost}
               onClose={() => setContextMenu(null)}
               onOpenEditor={(id) => void handleOpenInEditor(id)}
+              onRenameItem={(item) => setRenameModalItem(item)}
               onRunSelected={(items) => void handleRunBatch(items)}
               onAnalyzeVadSelected={(items) => void handleAnalyzeVad(items)}
               onTranscribeSelected={(items) => void handleTranscribeAll(items)}
@@ -3764,6 +3830,14 @@ export default function App() {
               items={phraseCutItems}
               onClose={() => setPhraseCutItems(null)}
               onCutPhrase={(phrase) => handleCutPhraseInItems(phraseCutItems, phrase)}
+            />
+          )}
+
+          {renameModalItem && (
+            <RenameFileModal
+              item={renameModalItem}
+              onClose={() => setRenameModalItem(null)}
+              onRename={(newName) => handleRenameItem(renameModalItem.id, newName)}
             />
           )}
 

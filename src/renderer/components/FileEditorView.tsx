@@ -6,6 +6,7 @@ import {
   Download,
   Keyboard,
   Moon,
+  Pencil,
   Save,
   Settings,
   Sun,
@@ -34,6 +35,7 @@ import {
   findNextKeptSegmentTime,
   findPreviousKeptSegmentTime,
 } from '@shared/shortcuts';
+import { splitFileName, validateRenamedFileName } from '@shared/fileRename';
 import {
   buildWordCutOverrides,
   computeEffectiveKeptIntervals,
@@ -86,6 +88,7 @@ interface FileEditorViewProps {
   onDeletePreset: (id: string) => Promise<void>;
   onApplyVadToBatch: (config: VadConfig) => Promise<void>;
   onPersistState: (patch: EditorSavePatch) => Promise<void>;
+  onRenameFile: (newName: string) => Promise<void>;
   onBackToQueue: () => void;
   onNavigateQueue: (direction: -1 | 1) => void;
   showToast: (
@@ -118,6 +121,7 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
   onDeletePreset,
   onApplyVadToBatch,
   onPersistState,
+  onRenameFile,
   onBackToQueue,
   onNavigateQueue,
   showToast,
@@ -140,6 +144,11 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
     session.transcribeOptions ?? { ...batchTranscribeOptions }
   );
   const [projectPath, setProjectPath] = useState<string | null>(session.projectPath);
+  const [isRenaming, setIsRenaming] = useState(false);
+  const [renameValue, setRenameValue] = useState('');
+  const [renamingBusy, setRenamingBusy] = useState(false);
+  const renameInputRef = useRef<HTMLInputElement | null>(null);
+  const renameSubmittingRef = useRef(false);
 
   const [undoStack, setUndoStack] = useState<EditSnapshot[]>([]);
   const [redoStack, setRedoStack] = useState<EditSnapshot[]>([]);
@@ -232,6 +241,9 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
     setFillerWords(session.fillerWords?.length ? session.fillerWords : settings.defaultFillerWords);
     setTranscribeOptions(session.transcribeOptions ?? { ...batchTranscribeOptions });
     setProjectPath(session.projectPath);
+    setIsRenaming(false);
+    setRenamingBusy(false);
+    renameSubmittingRef.current = false;
     setUndoStack([]);
     setRedoStack([]);
     setSelectedWordIds(new Set());
@@ -243,6 +255,93 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
   }, [session.itemId]);
 
   // Subscribe to single-file transcribe & export progress streams
+  useEffect(() => {
+    setProjectPath(session.projectPath);
+  }, [session.projectPath]);
+
+  const editableFileName = useMemo(() => {
+    if (session.isProject && projectPath) {
+      return projectPath.split(/[\\/]/).pop() || session.media.fileName;
+    }
+    return session.media.fileName;
+  }, [session.isProject, projectPath, session.media.fileName]);
+
+  const editableFilePath =
+    session.isProject && projectPath ? projectPath : session.sourceFilePath;
+
+  const { ext: editableFileExt } = useMemo(
+    () => splitFileName(editableFileName),
+    [editableFileName]
+  );
+
+  const startRenaming = useCallback(() => {
+    if (renamingBusy) return;
+    const { baseName } = splitFileName(editableFileName);
+    setRenameValue(baseName);
+    setIsRenaming(true);
+    renameSubmittingRef.current = false;
+    requestAnimationFrame(() => {
+      renameInputRef.current?.focus();
+      renameInputRef.current?.select();
+    });
+  }, [editableFileName, renamingBusy]);
+
+  const cancelRenaming = useCallback(() => {
+    renameSubmittingRef.current = false;
+    setIsRenaming(false);
+    setRenamingBusy(false);
+  }, []);
+
+  const handleShowInFolder = useCallback(() => {
+    window.batchApi.showInFolder(editableFilePath).then((res) => {
+      if (!res.opened && res.error) showToast(res.error, true);
+    });
+  }, [editableFilePath, showToast]);
+
+  const commitRenaming = useCallback(
+    async (keepOpenOnError: boolean) => {
+      if (renameSubmittingRef.current) return;
+      const validation = validateRenamedFileName(editableFileName, renameValue);
+      if (!validation.ok) {
+        showToast(validation.error, true);
+        if (keepOpenOnError) {
+          requestAnimationFrame(() => {
+            renameInputRef.current?.focus();
+            renameInputRef.current?.select();
+          });
+        } else {
+          setIsRenaming(false);
+        }
+        return;
+      }
+      if (validation.unchanged) {
+        setIsRenaming(false);
+        return;
+      }
+
+      renameSubmittingRef.current = true;
+      setRenamingBusy(true);
+      try {
+        await onRenameFile(renameValue);
+        setIsRenaming(false);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), true);
+        if (keepOpenOnError) {
+          requestAnimationFrame(() => {
+            renameInputRef.current?.focus();
+            renameInputRef.current?.select();
+          });
+        } else {
+          setIsRenaming(false);
+        }
+      } finally {
+        renameSubmittingRef.current = false;
+        setRenamingBusy(false);
+      }
+    },
+    [editableFileName, onRenameFile, renameValue, showToast]
+  );
+
   useEffect(() => {
     const offT = window.batchApi.onEditorTranscribeProgress((p) => setTranscribeProgress(p));
     const offE = window.batchApi.onEditorExportProgress((p) => setExportProgress(p));
@@ -1058,6 +1157,14 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
 
     return window.batchApi.onMenuAction((action) => {
       switch (action) {
+        case 'rename-file':
+          if (!isSettingsOpen && !isShortcutsOpen && !showExportModal && !confirmDialog) {
+            startRenaming();
+          }
+          break;
+        case 'show-in-folder':
+          handleShowInFolder();
+          break;
         case 'save-project':
           handleSaveProject();
           break;
@@ -1109,6 +1216,8 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
     isShortcutsOpen,
     confirmDialog,
     showExportModal,
+    startRenaming,
+    handleShowInFolder,
   ]);
 
   // Complete keyboard shortcuts parity with single-file Transcript Trimmer
@@ -1134,6 +1243,13 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
       if (isSettingsOpen || isShortcutsOpen || confirmDialog) return;
 
       if (e.key === 'Escape') {
+        if (isRenaming) {
+          if (!renamingBusy) {
+            e.preventDefault();
+            cancelRenaming();
+          }
+          return;
+        }
         if (showExportModal) {
           if (!exporting) {
             e.preventDefault();
@@ -1342,8 +1458,16 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
           return;
         }
       }
-      if (e.key === 'F2' && !e.shiftKey) {
-        if (transcriptRef.current?.editSelectedWord()) e.preventDefault();
+      if (e.key === 'F2' && !e.altKey) {
+        if (e.shiftKey) {
+          e.preventDefault();
+          startRenaming();
+          return;
+        }
+        e.preventDefault();
+        if (!transcriptRef.current?.editSelectedWord()) {
+          startRenaming();
+        }
         return;
       }
       if (keyLower === 'd' && !e.shiftKey) {
@@ -1390,10 +1514,14 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
     effectiveTranscript,
     isSettingsOpen,
     isShortcutsOpen,
+    isRenaming,
+    renamingBusy,
     confirmDialog,
     showExportModal,
     exporting,
     showFillerDrawer,
+    cancelRenaming,
+    startRenaming,
     handleTogglePlay,
     handleCutWords,
     handleKeepWords,
@@ -1474,8 +1602,50 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
         </div>
 
         <div className="topbar-center">
-          <div className="file-pill" title={session.sourceFilePath}>
-            <span className="file-pill-name">{session.media.fileName}</span>
+          <div
+            className={`file-pill ${isRenaming ? 'file-pill-editing' : ''}`}
+            title={isRenaming ? undefined : `Click to rename file (Shift+F2)\n${editableFilePath}`}
+          >
+            {isRenaming ? (
+              <div className="file-pill-rename-wrap">
+                <input
+                  ref={renameInputRef}
+                  type="text"
+                  className="file-pill-input"
+                  value={renameValue}
+                  disabled={renamingBusy}
+                  aria-label="Rename file"
+                  onChange={(e) => setRenameValue(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      void commitRenaming(true);
+                    } else if (e.key === 'Escape') {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      if (!renamingBusy) cancelRenaming();
+                    }
+                  }}
+                  onBlur={() => {
+                    if (!renamingBusy) void commitRenaming(false);
+                  }}
+                />
+                {editableFileExt && (
+                  <span className="file-pill-ext mono">{editableFileExt}</span>
+                )}
+              </div>
+            ) : (
+              <button
+                type="button"
+                className="file-pill-name-btn"
+                onClick={startRenaming}
+                title={`Click to rename file (Shift+F2)\n${editableFilePath}`}
+              >
+                <span className="file-pill-name">{editableFileName}</span>
+                <Pencil size={11} className="file-pill-edit-icon" />
+              </button>
+            )}
             <span className="badge">{session.media.codec.toUpperCase()}</span>
             {hasCustomVad && <span className="badge badge-accent">Custom VAD</span>}
             {shouldMarkEdited && <span className="badge badge-warning">Edited</span>}

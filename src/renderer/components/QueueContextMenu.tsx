@@ -3,6 +3,7 @@ import {
   Activity,
   Check,
   ChevronRight,
+  FilePenLine,
   FolderOpen,
   Pencil,
   Play,
@@ -26,6 +27,7 @@ export interface QueueContextMenuProps {
   retranscribeEstCost: number | null;
   onClose: () => void;
   onOpenEditor: (itemId: string) => void;
+  onRenameItem: (item: BatchFileItem) => void;
   onRunSelected: (items: BatchFileItem[]) => void;
   onAnalyzeVadSelected: (items: BatchFileItem[]) => void;
   onTranscribeSelected: (items: BatchFileItem[]) => void;
@@ -49,6 +51,7 @@ export const QueueContextMenu: React.FC<QueueContextMenuProps> = ({
   retranscribeEstCost,
   onClose,
   onOpenEditor,
+  onRenameItem,
   onRunSelected,
   onAnalyzeVadSelected,
   onTranscribeSelected,
@@ -153,6 +156,17 @@ export const QueueContextMenu: React.FC<QueueContextMenuProps> = ({
             <Pencil size={13} />
             <span className="ctx-item-label">Open in Editor</span>
             <span className="ctx-shortcut">Enter</span>
+          </button>
+          <button
+            type="button"
+            className="ctx-item"
+            role="menuitem"
+            disabled={running || singleItem.status === 'running'}
+            onClick={() => invoke(() => onRenameItem(singleItem))}
+          >
+            <FilePenLine size={13} />
+            <span className="ctx-item-label">Rename File…</span>
+            <span className="ctx-shortcut">F2</span>
           </button>
           <div className="ctx-sep" />
         </>

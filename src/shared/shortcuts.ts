@@ -208,8 +208,9 @@ export const KEYBOARD_SHORTCUTS: ShortcutDefinition[] = [
     category: 'Transcript & Editing',
     keys: ['F2'],
     title: 'Edit selected word inline',
-    description: 'Fix a typo on the currently selected transcript word without changing audio timing.',
-    keywords: ['edit', 'rename', 'typo', 'spelling', 'text', 'word'],
+    description:
+      'Fix a typo on the currently selected transcript word without changing audio timing (renames the file if no word is selected).',
+    keywords: ['edit', 'typo', 'spelling', 'text', 'word'],
   },
   {
     id: 'undo',
@@ -425,6 +426,24 @@ export const KEYBOARD_SHORTCUTS: ShortcutDefinition[] = [
     title: 'Remove selected rows from Queue',
     description: 'Remove the selected file(s) from the batch queue without deleting files on disk.',
     keywords: ['queue', 'remove', 'delete', 'selected', 'del'],
+  },
+  {
+    id: 'rename-file',
+    category: 'Files & Workflow',
+    keys: ['Shift', 'F2'],
+    altKeys: ['F2'],
+    title: 'Rename File on disk (Editor & Queue)',
+    description:
+      'Rename the active file on disk. Shift+F2 always renames in the Editor; F2 also renames when no word is selected or on a selected row in Queue view.',
+    keywords: ['rename', 'file', 'title', 'name', 'f2', 'disk', 'editor', 'queue'],
+  },
+  {
+    id: 'show-in-folder',
+    category: 'Files & Workflow',
+    keys: ['Ctrl', 'Shift', 'E'],
+    title: 'Show File in Folder (Editor)',
+    description: 'Reveal the active file in Windows Explorer.',
+    keywords: ['show', 'folder', 'explorer', 'reveal', 'locate', 'open', 'path', 'file', 'editor'],
   },
   {
     id: 'show-cli',

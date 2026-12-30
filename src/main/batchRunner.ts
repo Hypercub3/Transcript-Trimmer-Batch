@@ -11,6 +11,7 @@ import {
   PersistedItemWorkState,
   PreviousBatchSessionData,
   ProjectFileData,
+  RenameItemResult,
   SUPPORTED_MEDIA_EXTENSIONS,
   TimeInterval,
   TranscribeOptions,
@@ -33,6 +34,7 @@ import {
   hasCustomEditorEdits,
   resolveBatchOutputPath,
 } from '../shared/timelineEngine';
+import { validateRenamedFileName } from '../shared/fileRename';
 import {
   computeWaveformPeaks,
   decodeToPcm16kMono,
@@ -632,6 +634,92 @@ export class BatchRunner {
       this.editorSessionMeta.delete(id);
     }
     this.emit();
+  }
+
+  async renameItem(itemId: string, newName: string): Promise<RenameItemResult> {
+    if (this.running) {
+      throw new Error('Pause or finish the active batch before renaming files.');
+    }
+
+    const item = this.items.find((i) => i.id === itemId);
+    if (!item) {
+      throw new Error('Queue item no longer exists.');
+    }
+    if (item.status === 'running') {
+      throw new Error('Cannot rename a file while it is being processed.');
+    }
+
+    const validation = validateRenamedFileName(item.fileName, newName);
+    if (!validation.ok) {
+      throw new Error(validation.error);
+    }
+
+    const oldPath = item.filePath;
+    if (validation.unchanged) {
+      const snapshot = this.getSnapshot();
+      const unchangedItem = snapshot.items.find((i) => i.id === itemId)!;
+      return { item: unchangedItem, oldPath, newPath: oldPath, snapshot };
+    }
+
+    if (!fs.existsSync(oldPath)) {
+      throw new Error(`File not found on disk: ${oldPath}`);
+    }
+
+    const dir = path.dirname(oldPath);
+    const newPath = path.join(dir, validation.fileName);
+    const isCaseOnly = oldPath.toLowerCase() === newPath.toLowerCase();
+
+    if (!isCaseOnly) {
+      if (
+        this.items.some(
+          (i) => i.id !== item.id && i.filePath.toLowerCase() === newPath.toLowerCase()
+        )
+      ) {
+        throw new Error(`A file named "${validation.fileName}" is already in the queue.`);
+      }
+      if (fs.existsSync(newPath)) {
+        throw new Error(`A file named "${validation.fileName}" already exists in this folder.`);
+      }
+    }
+
+    try {
+      await fs.promises.rename(oldPath, newPath);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'EBUSY' || code === 'EPERM') {
+        await new Promise((r) => setTimeout(r, 60));
+        try {
+          await fs.promises.rename(oldPath, newPath);
+        } catch {
+          throw new Error(
+            `Could not rename "${item.fileName}": the file may be open in another program.`
+          );
+        }
+      } else {
+        throw new Error(
+          `Could not rename "${item.fileName}": ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
+    }
+
+    item.filePath = newPath;
+    item.fileName = validation.fileName;
+    item.ext = path.extname(validation.fileName).slice(1).toUpperCase();
+
+    const state = this.workStates.get(itemId);
+    if (item.isProject) {
+      item.projectPath = newPath;
+      if (state) {
+        state.projectPath = newPath;
+      }
+    } else if (state) {
+      state.sourceFilePath = newPath;
+    }
+
+    this.emit();
+    const snapshot = this.getSnapshot();
+    const updatedItem = snapshot.items.find((i) => i.id === itemId)!;
+    return { item: updatedItem, oldPath, newPath, snapshot };
   }
 
   resetItemsToQueued(itemIds: string[]): number {
