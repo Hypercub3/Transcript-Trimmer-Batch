@@ -67,7 +67,7 @@ flowchart LR
 | --- | --- |
 | `src/shared/types.ts` | Canonical TypeScript interfaces for both batch and interactive editing (`VadConfig`, `ManualOverride`, `WordToken`, `TranscriptData`, `VadAnalysisData`, `WaveformData`, `ProjectFileData`, `BatchJobConfig`, `BatchFileItem`, `BatchProjectFileData`, `PreviousBatchSessionData`, `EditorSessionPayload`, `EditorSavePatch`, `AppSettings`), built-in VAD presets, default filler words, and default batch configuration. |
 | `src/shared/timelineEngine.ts` | Deterministic, pure-function timeline math shared by Main (batch/single export & filler cutting) and Renderer (live editor preview & CLI command preview). Includes `buildFillerWordOverrides`, `resolveBatchOutputPath`, and `buildCliCommandPreview`. |
-| `src/shared/queueTable.ts` | Natural numeric filename comparison (`Intl.Collator`), tri-state sort cycling (`asc` → `desc` → queue order), status priority ranking, in-place adjacent column resizing (`resizeAdjacentColumns`), and queue column width clamping/sanitization. |
+| `src/shared/queueTable.ts` | Natural numeric filename comparison (`Intl.Collator`), tri-state sort cycling (`asc` → `desc` → queue order), status priority ranking, and queue column width clamping/sanitization. |
 | `src/shared/fileRename.ts` | Windows filename validation, extension preservation, case-only rename handling, and safe rename path resolution shared by queue and editor rename workflows. |
 | `src/shared/recentProjects.ts` | Case- and slash-insensitive deduplication, 15-entry capping, removal, and sanitization for the recent `.tbatch` projects list. |
 | `src/shared/shortcuts.ts` | Centralized keyboard shortcut registry (`KEYBOARD_SHORTCUTS`), category/synonym search filtering (`filterShortcuts`), playback rate constants, segment jumping (`findPreviousKeptSegmentTime` / `findNextKeptSegmentTime`), and Preview-Edited-aware skip calculation (`computeSkipTargetTime`). |
@@ -101,7 +101,7 @@ flowchart LR
 | `launcher/Launcher.cs` | Lightweight C# launcher compiled into both `Transcript Trimmer Batch.exe` (`/target:winexe` GUI launcher) and `ttrim-batch.exe` (`/target:exe /define:CONSOLE_CLI` synchronous console CLI wrapper with native stdout/stderr and exit codes). |
 | `scripts/` | Build, FFmpeg staging & release scripts (`build-electron.mjs`, `build-launcher.mjs`, `prepare-ffmpeg.mjs`, `build-release.mjs`, `dev.mjs`, `generate-icon.ps1`). |
 | `resources/` | Bundled `models/silero_vad.onnx` (~2.2 MB), multi-size Windows `icon.ico`, and gitignored `bin/` (`ffmpeg.exe`, `ffprobe.exe`) staged for releases. |
-| `tests/` | Vitest unit test suites (63 tests across 11 suites): `batchVadOverride.test.ts`, `cli.test.ts`, `fileRename.test.ts`, `openrouterAndCache.test.ts`, `portable.test.ts`, `queueTable.test.ts`, `recentProjects.test.ts`, `retranscribe.test.ts`, `sessionStore.test.ts`, `shortcuts.test.ts`, and `timelineEngine.test.ts`. |
+| `tests/` | Vitest unit test suites (62 tests across 11 suites): `batchVadOverride.test.ts`, `cli.test.ts`, `fileRename.test.ts`, `openrouterAndCache.test.ts`, `portable.test.ts`, `queueTable.test.ts`, `recentProjects.test.ts`, `retranscribe.test.ts`, `sessionStore.test.ts`, `shortcuts.test.ts`, and `timelineEngine.test.ts`. |
 
 ---
 
@@ -305,7 +305,7 @@ Additionally, `window.batchApi.getPathForFile(file)` wraps Electron's `webUtils.
 
 ## 10. Renderer Implementation Notes
 
-- **Queue Table Persistence (`App.tsx` + `queueTable.ts`):** Sort state (`ttrim-batch.queueSort.v1`) and custom column widths (`ttrim-batch.queueColWidths.v1`) persist in `localStorage`. Column resize handles support pointer dragging, double-click to reset a single column, and `Shift+Double-click` to reset all columns.
+- **Queue Table Persistence (`App.tsx` + `queueTable.ts`):** Sort state (`ttrim-batch.queueSort.v1`) and custom column widths (`ttrim-batch.queueColWidths.v1`) persist in `localStorage`. Column resize handles support pointer dragging, double-click to auto-fit a column to its rendered content (measuring the header and up to 250 visible rows via an off-screen `.queue-table-measure` table), and `Shift+Double-click` to reset all columns.
 - **Editor ↔ Queue Sync (`FileEditorView.tsx`):** Edits debounce-sync to `BatchRunner` every `350 ms` and flush synchronously before navigating Prev/Next or returning to the Queue so no manual edits are lost.
 - **60 fps Skip-Cuts Loop (`FileEditorView.tsx`):** While playing, a `requestAnimationFrame` loop checks `audio.currentTime` against `keptIntervals` via `findNextKeptTime`, skipping cut regions instantaneously in *Preview Edited* mode and pausing after the final kept segment.
 - **Undo / Redo Grouping (`FileEditorView.tsx`):** Maintains up to `60` `EditSnapshot` entries (`vadConfig`, `hasCustomVad`, `manualOverrides`, `wordEdits`). Continuous VAD slider drags debounce by `400 ms` so each drag records as one undoable step.
@@ -328,7 +328,7 @@ Additionally, `window.batchApi.getPathForFile(file)` wraps Electron's `webUtils.
 | `npm run build:launcher` | Runs `scripts/build-launcher.mjs`: generates `resources/icon.ico` if missing (`scripts/generate-icon.ps1`) and compiles `launcher/Launcher.cs` into both `Transcript Trimmer Batch.exe` (GUI) and `ttrim-batch.exe` (synchronous console CLI) using Windows `.NET Framework csc.exe`. |
 | `npm run prepare:ffmpeg` | Runs `scripts/prepare-ffmpeg.mjs`: stages standalone static Windows x64 `ffmpeg.exe` and `ffprobe.exe` into gitignored `resources/bin/` for offline release packaging. |
 | `npm start` | Runs `npm run build` then launches `electron .`. |
-| `npm test` | Executes the Vitest unit test suite (63 tests across 11 suites). |
+| `npm test` | Executes the Vitest unit test suite (62 tests across 11 suites). |
 | `npm run typecheck` | Runs TypeScript type checking (`tsc --noEmit`). |
 | `npm run dist:win` | Runs `scripts/build-release.mjs`: stages static FFmpeg, builds production bundles, runs `electron-builder --win nsis portable --x64` in a local temp staging directory (preventing cloud-sync EPERM/EBUSY locks), assembles the zero-extraction Portable Folder + `.zip` with `portable.flag`, and copies final release binaries plus `SHA256SUMS.txt` into `release/`. |
 | `npm run dist:portable` | Runs `scripts/build-release.mjs --portable-only` to generate the single-file portable `.exe`, portable folder/ZIP, and `SHA256SUMS.txt` without the NSIS installer. |

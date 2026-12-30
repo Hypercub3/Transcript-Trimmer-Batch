@@ -73,7 +73,7 @@ On import, files are automatically deduplicated and probed in parallel with `ffp
 - **Native Desktop Multi-Select & Context Menu:** Use `Click`, `Ctrl+Click`, `Shift+Click`, `Shift+↑/↓`, `Ctrl+A`, and `Delete` to select one or more queue rows. Right-click any selection to open the context menu (**Open in Editor**, **Run / Export**, **Analyze VAD Preview**, **Transcribe / Re-transcribe**, **Apply VAD Preset**, **Reset Custom VAD**, **Cut Filler Words**, **Find & Cut Phrase**, **Rename File**, **Reset Status**, **Show in Explorer**, and **Remove**).
 - **Filter Tabs & Unified Search:** Filter the queue by `All`, `Active` (queued/running), `Done` (done/skipped), or `Issues` (warning/failed/cancelled) with live counts, and search both **filenames/paths and transcript contents** in a single search box (surfacing highlighted transcript match snippets under matching rows). When a filter is active, **Prev / Next** inside the interactive editor steps through the filtered subset.
 - **Column Sorting:** Click **Source File**, **Duration**, **Stage / Progress**, or **Status** column headers to cycle **Ascending → Descending → Default Queue Order**. Filename sorting uses natural numeric ordering (`ep2.mp3` comes before `ep10.mp3`). Your sort order is remembered across restarts and also defines **Prev / Next** order inside the interactive editor.
-- **Column Resizing:** Drag any column header divider to resize adjacent columns in-place without horizontal overflow (the default Duration column is widened so original-to-trimmed duration pairs fit cleanly). **Double-click** a divider to reset that column's width, or **`Shift` + Double-click** to reset all columns to defaults.
+- **Column Resizing:** Drag any column header divider to resize columns independently (the default Duration column is widened so original-to-trimmed duration pairs fit cleanly). **Double-click** a divider to **auto-fit** that column to its content, or **`Shift` + Double-click** to reset all columns to defaults.
 - **Duration Previews:** Once VAD or editor edits are computed, the **Duration** column previews estimated trimmed length (`~MM:SS.t`) and savings percentage before export.
 - **Row Badges:**
   - `Transcript` — OpenRouter transcript is cached for editing and export.
@@ -361,7 +361,7 @@ Press **`?`** or **`Ctrl+/`** (or click the **Keyboard** icon) in either the Que
 | **Queue Row** | Click | Select item in the bottom File Inspector |
 | **Queue Row** | Double-click | Open file in the full Interactive Editor |
 | **Queue Header** | Click | Cycle sort (Ascending → Descending → Default queue order) |
-| **Queue Header Divider** | Drag / Double-click / `Shift`+Double-click | Resize column / reset column / reset all columns |
+| **Queue Header Divider** | Drag / Double-click / `Shift`+Double-click | Resize column / auto-fit column to content / reset all columns |
 | **Waveform** | Click | Seek playhead to clicked time |
 | **Waveform** | Drag green segment edge | Fine-tune cut boundary (millisecond precision) |
 | **Waveform** | `Shift` + Drag | Select custom time range to Cut or Keep |

@@ -9,8 +9,8 @@ using System.Windows.Forms;
 [assembly: AssemblyTitle("Transcript Trimmer Batch")]
 [assembly: AssemblyDescription("Batch Silero VAD & OpenRouter Audio Transcript Trimmer")]
 [assembly: AssemblyProduct("Transcript Trimmer Batch")]
-[assembly: AssemblyVersion("1.0.2.0")]
-[assembly: AssemblyFileVersion("1.0.2.0")]
+[assembly: AssemblyVersion("1.0.3.0")]
+[assembly: AssemblyFileVersion("1.0.3.0")]
 
 internal static class Program
 {

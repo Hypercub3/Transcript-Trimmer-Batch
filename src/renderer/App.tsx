@@ -64,7 +64,6 @@ import {
   DEFAULT_QUEUE_COLUMN_WIDTHS,
   extractContentMatchSnippet,
   filterQueueItems,
-  MIN_QUEUE_COLUMN_WIDTHS,
   nextSortState,
   QueueColumnWidths,
   QueueFilterTab,
@@ -72,7 +71,6 @@ import {
   QueueSortState,
   RESIZABLE_COLUMN_IDS,
   ResizableColumnId,
-  resizeAdjacentColumns,
   sanitizeColumnWidths,
   sanitizeSortState,
   sortQueueItems,
@@ -355,6 +353,11 @@ export default function App() {
 
       resizeCleanupRef.current?.();
 
+      const activeEl = document.activeElement as HTMLElement | null;
+      if (activeEl?.closest('.queue-table thead')) {
+        activeEl.blur();
+      }
+
       const snapshotWidths: QueueColumnWidths = {
         ...(columnWidths ?? DEFAULT_QUEUE_COLUMN_WIDTHS),
       };
@@ -363,15 +366,13 @@ export default function App() {
         if (el) {
           const measured = el.getBoundingClientRect().width;
           if (measured > 0) {
-            snapshotWidths[id] =
-              id === 'source'
-                ? Math.max(MIN_QUEUE_COLUMN_WIDTHS.source, Math.round(measured))
-                : clampColumnWidth(id, measured);
+            snapshotWidths[id] = clampColumnWidth(id, measured);
           }
         }
       }
 
       const startX = e.clientX;
+      const startWidth = snapshotWidths[colId];
       setColumnWidths(snapshotWidths);
       setResizingCol(colId);
 
@@ -382,7 +383,11 @@ export default function App() {
 
       const handlePointerMove = (moveEvent: PointerEvent) => {
         const deltaX = moveEvent.clientX - startX;
-        setColumnWidths(resizeAdjacentColumns(snapshotWidths, colId, deltaX));
+        const nextWidth = clampColumnWidth(colId, startWidth + deltaX);
+        setColumnWidths((prev) => ({
+          ...(prev ?? snapshotWidths),
+          [colId]: nextWidth,
+        }));
       };
 
       const cleanup = () => {
@@ -403,19 +408,57 @@ export default function App() {
     [columnWidths]
   );
 
-  const handleResetColumnWidth = useCallback(
+  const handleAutoFitColumnWidth = useCallback(
     (colId: ResizableColumnId, resetAll = false) => {
-      if (resetAll || colId === 'source') {
+      if (resetAll) {
         setColumnWidths(null);
         return;
       }
-      setColumnWidths((prev) => {
-        if (!prev) return null;
-        return {
-          ...prev,
-          [colId]: DEFAULT_QUEUE_COLUMN_WIDTHS[colId],
-        };
-      });
+
+      const wrap = tableWrapRef.current;
+      const table = wrap?.querySelector('table.queue-table');
+      const colIndex = RESIZABLE_COLUMN_IDS.indexOf(colId);
+      if (!wrap || !table || colIndex < 0) return;
+
+      const probeTable = document.createElement('table');
+      probeTable.className = 'queue-table queue-table-measure';
+      const probeThead = document.createElement('thead');
+      const probeHeadRow = document.createElement('tr');
+      const th = table.querySelectorAll('thead tr th')[colIndex];
+      if (th) {
+        probeHeadRow.appendChild(th.cloneNode(true));
+      }
+      probeThead.appendChild(probeHeadRow);
+      probeTable.appendChild(probeThead);
+
+      const probeTbody = document.createElement('tbody');
+      const rows = table.querySelectorAll('tbody tr');
+      const maxRowsToMeasure = Math.min(rows.length, 250);
+      for (let i = 0; i < maxRowsToMeasure; i++) {
+        const cell = rows[i].children[colIndex] as HTMLElement | undefined;
+        if (!cell || cell.hasAttribute('colspan')) continue;
+        const tr = document.createElement('tr');
+        tr.appendChild(cell.cloneNode(true));
+        probeTbody.appendChild(tr);
+      }
+      probeTable.appendChild(probeTbody);
+
+      let measuredWidth = DEFAULT_QUEUE_COLUMN_WIDTHS[colId];
+      wrap.appendChild(probeTable);
+      try {
+        const rectWidth = probeTable.getBoundingClientRect().width;
+        if (rectWidth > 0) {
+          measuredWidth = Math.ceil(rectWidth) + 8;
+        }
+      } finally {
+        probeTable.remove();
+      }
+
+      const nextWidth = clampColumnWidth(colId, measuredWidth);
+      setColumnWidths((prev) => ({
+        ...(prev ?? DEFAULT_QUEUE_COLUMN_WIDTHS),
+        [colId]: nextWidth,
+      }));
     },
     []
   );
@@ -1517,8 +1560,8 @@ export default function App() {
   }, [snapshot.items]);
 
   const activeColumnWidths = columnWidths ?? DEFAULT_QUEUE_COLUMN_WIDTHS;
-  const tableMinWidth =
-    MIN_QUEUE_COLUMN_WIDTHS.source +
+  const totalTableWidth =
+    activeColumnWidths.source +
     activeColumnWidths.duration +
     activeColumnWidths.progress +
     activeColumnWidths.status;
@@ -3246,13 +3289,14 @@ export default function App() {
               <div className="table-wrap" ref={tableWrapRef}>
                 <table
                   className={`queue-table ${resizingCol ? 'is-resizing' : ''}`}
-                  style={{ width: '100%', minWidth: tableMinWidth }}
+                  style={{ width: `max(100%, ${totalTableWidth}px)` }}
                 >
                   <colgroup>
-                    <col />
+                    <col style={{ width: activeColumnWidths.source }} />
                     <col style={{ width: activeColumnWidths.duration }} />
                     <col style={{ width: activeColumnWidths.progress }} />
                     <col style={{ width: activeColumnWidths.status }} />
+                    <col />
                   </colgroup>
                   <thead>
                     <tr>
@@ -3277,11 +3321,11 @@ export default function App() {
                           role="separator"
                           aria-orientation="vertical"
                           aria-label="Resize Source File column"
-                          title="Drag to resize column (double-click to reset, Shift+double-click to reset all)"
+                          title="Drag to resize column (double-click to auto-fit, Shift+double-click to reset all)"
                           onPointerDown={(e) => handleResizeStart(e, 'source')}
                           onDoubleClick={(e) => {
                             e.stopPropagation();
-                            handleResetColumnWidth('source', e.shiftKey);
+                            handleAutoFitColumnWidth('source', e.shiftKey);
                           }}
                           onClick={(e) => e.stopPropagation()}
                         />
@@ -3307,11 +3351,11 @@ export default function App() {
                           role="separator"
                           aria-orientation="vertical"
                           aria-label="Resize Duration column"
-                          title="Drag to resize column (double-click to reset, Shift+double-click to reset all)"
+                          title="Drag to resize column (double-click to auto-fit, Shift+double-click to reset all)"
                           onPointerDown={(e) => handleResizeStart(e, 'duration')}
                           onDoubleClick={(e) => {
                             e.stopPropagation();
-                            handleResetColumnWidth('duration', e.shiftKey);
+                            handleAutoFitColumnWidth('duration', e.shiftKey);
                           }}
                           onClick={(e) => e.stopPropagation()}
                         />
@@ -3337,11 +3381,11 @@ export default function App() {
                           role="separator"
                           aria-orientation="vertical"
                           aria-label="Resize Stage / Progress column"
-                          title="Drag to resize column (double-click to reset, Shift+double-click to reset all)"
+                          title="Drag to resize column (double-click to auto-fit, Shift+double-click to reset all)"
                           onPointerDown={(e) => handleResizeStart(e, 'progress')}
                           onDoubleClick={(e) => {
                             e.stopPropagation();
-                            handleResetColumnWidth('progress', e.shiftKey);
+                            handleAutoFitColumnWidth('progress', e.shiftKey);
                           }}
                           onClick={(e) => e.stopPropagation()}
                         />
@@ -3362,7 +3406,21 @@ export default function App() {
                           <span className="th-label">Status</span>
                           {renderSortIcon('status')}
                         </button>
+                        <div
+                          className="col-resize-handle"
+                          role="separator"
+                          aria-orientation="vertical"
+                          aria-label="Resize Status column"
+                          title="Drag to resize column (double-click to auto-fit, Shift+double-click to reset all)"
+                          onPointerDown={(e) => handleResizeStart(e, 'status')}
+                          onDoubleClick={(e) => {
+                            e.stopPropagation();
+                            handleAutoFitColumnWidth('status', e.shiftKey);
+                          }}
+                          onClick={(e) => e.stopPropagation()}
+                        />
                       </th>
+                      <th className="th-spacer" aria-hidden="true" />
                     </tr>
                   </thead>
                   <tbody>
@@ -3504,13 +3562,14 @@ export default function App() {
                               {item.status}
                             </span>
                           </td>
+                          <td className="td-spacer" aria-hidden="true" />
                         </tr>
                       );
                     })}
                     {filteredItems.length === 0 && (
                       <tr>
                         <td
-                          colSpan={4}
+                          colSpan={5}
                           style={{ textAlign: 'center', padding: 24, color: 'var(--text-muted)' }}
                         >
                           No queue items match the current filter.

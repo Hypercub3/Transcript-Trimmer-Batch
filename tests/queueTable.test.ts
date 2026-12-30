@@ -8,7 +8,6 @@ import {
   MAX_QUEUE_COLUMN_WIDTHS,
   MIN_QUEUE_COLUMN_WIDTHS,
   nextSortState,
-  resizeAdjacentColumns,
   sanitizeColumnWidths,
   sanitizeSortState,
   sortQueueItems,
@@ -166,37 +165,6 @@ describe('column width and sort state sanitization', () => {
       field: 'duration',
       direction: 'desc',
     });
-  });
-
-  it('resizes adjacent columns in-place without changing combined width', () => {
-    const start = { source: 500, duration: 172, progress: 280, status: 115 };
-
-    // Dragging duration | progress right widens duration and shrinks progress equally
-    const widened = resizeAdjacentColumns(start, 'duration', 40);
-    expect(widened.duration).toBe(212);
-    expect(widened.progress).toBe(240);
-    expect(widened.duration + widened.progress).toBe(start.duration + start.progress);
-    expect(widened.source).toBe(start.source);
-    expect(widened.status).toBe(start.status);
-
-    // Stops cleanly when the right neighbor hits its minimum width
-    const clampedRight = resizeAdjacentColumns(start, 'duration', 500);
-    expect(clampedRight.progress).toBe(MIN_QUEUE_COLUMN_WIDTHS.progress);
-    expect(clampedRight.duration + clampedRight.progress).toBe(start.duration + start.progress);
-
-    // Dragging source | duration left widens duration and shrinks source down to min
-    const leftDrag = resizeAdjacentColumns(start, 'source', -60);
-    expect(leftDrag.source).toBe(440);
-    expect(leftDrag.duration).toBe(232);
-    expect(leftDrag.progress).toBe(start.progress);
-    expect(leftDrag.status).toBe(start.status);
-
-    // Dragging progress | status adjusts only progress and status
-    const statusDrag = resizeAdjacentColumns(start, 'progress', -30);
-    expect(statusDrag.progress).toBe(250);
-    expect(statusDrag.status).toBe(145);
-    expect(statusDrag.source).toBe(start.source);
-    expect(statusDrag.duration).toBe(start.duration);
   });
 });
 

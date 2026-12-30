@@ -24,7 +24,7 @@ export type QueueColumnWidths = Record<ResizableColumnId, number>;
 export const DEFAULT_QUEUE_COLUMN_WIDTHS: QueueColumnWidths = {
   source: 440,
   duration: 172,
-  progress: 280,
+  progress: 240,
   status: 115,
 };
 
@@ -142,46 +142,6 @@ export function clampColumnWidth(col: ResizableColumnId, width: number): number 
   return Math.round(
     Math.min(MAX_QUEUE_COLUMN_WIDTHS[col], Math.max(MIN_QUEUE_COLUMN_WIDTHS[col], width))
   );
-}
-
-/**
- * Resizes the divider between `leftCol` and its immediate right neighbor in-place,
- * keeping the combined width of the pair constant so trailing columns are never
- * pushed out of the table viewport.
- */
-export function resizeAdjacentColumns(
-  startWidths: QueueColumnWidths,
-  leftCol: ResizableColumnId,
-  deltaX: number
-): QueueColumnWidths {
-  const leftIdx = RESIZABLE_COLUMN_IDS.indexOf(leftCol);
-  if (leftIdx < 0 || leftIdx >= RESIZABLE_COLUMN_IDS.length - 1 || !Number.isFinite(deltaX)) {
-    return { ...startWidths };
-  }
-
-  const rightCol = RESIZABLE_COLUMN_IDS[leftIdx + 1];
-  const startLeft = startWidths[leftCol];
-  const startRight = startWidths[rightCol];
-
-  const minDeltaLeft = MIN_QUEUE_COLUMN_WIDTHS[leftCol] - startLeft;
-  // Source column is fluid (auto-fills remaining table width), so don't artificially cap its growth.
-  const maxDeltaLeft =
-    leftCol === 'source' ? Number.POSITIVE_INFINITY : MAX_QUEUE_COLUMN_WIDTHS[leftCol] - startLeft;
-  const minDeltaRight = startRight - MAX_QUEUE_COLUMN_WIDTHS[rightCol];
-  const maxDeltaRight = startRight - MIN_QUEUE_COLUMN_WIDTHS[rightCol];
-
-  const minDelta = Math.max(minDeltaLeft, minDeltaRight);
-  const maxDelta = Math.min(maxDeltaLeft, maxDeltaRight);
-  if (minDelta > maxDelta) {
-    return { ...startWidths };
-  }
-
-  const appliedDelta = Math.round(Math.min(maxDelta, Math.max(minDelta, deltaX)));
-  return {
-    ...startWidths,
-    [leftCol]: Math.round(startLeft + appliedDelta),
-    [rightCol]: Math.round(startRight - appliedDelta),
-  };
 }
 
 export function sanitizeColumnWidths(raw: unknown): QueueColumnWidths | null {
