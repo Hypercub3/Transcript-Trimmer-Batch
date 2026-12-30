@@ -46,6 +46,9 @@ pnpm-debug.log*
 *.flac
 *.ogg
 
+# Backup archives
+*.zip
+
 # Editor & IDE files
 .vscode/*
 !.vscode/extensions.json
