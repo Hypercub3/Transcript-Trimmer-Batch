@@ -1,6 +1,6 @@
 {
   "name": "transcript-trimmer-batch",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "description": "Windows batch desktop & CLI audio trimmer using Silero neural VAD and OpenRouter transcription",
   "main": "dist-electron/main.js",
   "scripts": {

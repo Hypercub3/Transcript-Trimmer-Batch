@@ -14,6 +14,8 @@ import {
   RotateCw,
   Scissors,
   Check,
+  Copy,
+  Download,
   Volume2,
   VolumeX,
   ZoomIn,
@@ -32,11 +34,13 @@ import {
   invertIntervals,
   mapOriginalToTrimmedTime,
 } from '@shared/timelineEngine';
+import { computeZoomViewportForRange } from '@shared/editorContext';
 
 export interface WaveformCanvasHandle {
   zoomIn: () => void;
   zoomOut: () => void;
   resetZoom: () => void;
+  zoomToRange: (start: number, end: number) => void;
 }
 
 interface WaveformCanvasProps {
@@ -64,6 +68,9 @@ interface WaveformCanvasProps {
   onRangeSelectionChange: (range: TimeInterval | null) => void;
   onEdgeAdjust: (oldTime: number, newTime: number, side: 'start' | 'end') => void;
   onApplyRangeOverride: (start: number, end: number, action: 'cut' | 'keep') => void;
+  onCopyRange: (start: number, end: number) => void;
+  onExportRange: (start: number, end: number) => void;
+  onWaveformContextMenu?: (payload: { x: number; y: number; timeSec: number }) => void;
 }
 
 interface EdgeDragState {
@@ -113,6 +120,9 @@ export const WaveformCanvas = forwardRef<WaveformCanvasHandle, WaveformCanvasPro
   onRangeSelectionChange,
   onEdgeAdjust,
   onApplyRangeOverride,
+  onCopyRange,
+  onExportRange,
+  onWaveformContextMenu,
 }, ref) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const minimapRef = useRef<HTMLCanvasElement | null>(null);
@@ -180,8 +190,13 @@ export const WaveformCanvas = forwardRef<WaveformCanvasHandle, WaveformCanvasPro
         setZoom(1);
         setViewStart(0);
       },
+      zoomToRange: (start: number, end: number) => {
+        const next = computeZoomViewportForRange(start, end, duration);
+        setZoom(next.zoom);
+        setViewStart(next.viewStart);
+      },
     }),
-    [applyZoomFactor]
+    [applyZoomFactor, duration]
   );
 
   // Keep playhead in view during playback when zoomed in
@@ -564,7 +579,7 @@ export const WaveformCanvas = forwardRef<WaveformCanvasHandle, WaveformCanvasPro
   };
 
   const handleMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
-    if (duration <= 0) return;
+    if (e.button !== 0 || duration <= 0) return;
     const rect = e.currentTarget.getBoundingClientRect();
     const x = e.clientX - rect.left;
     const t = xToTime(x, rect.width);
@@ -666,6 +681,7 @@ export const WaveformCanvas = forwardRef<WaveformCanvasHandle, WaveformCanvasPro
 
   const handleMinimapInteract = (e: React.MouseEvent<HTMLCanvasElement>) => {
     if (duration <= 0) return;
+    if (e.type === 'mousedown' && e.button !== 0) return;
     const rect = e.currentTarget.getBoundingClientRect();
     const frac = (e.clientX - rect.left) / Math.max(1, rect.width);
     const centerTime = frac * duration;
@@ -693,6 +709,15 @@ export const WaveformCanvas = forwardRef<WaveformCanvasHandle, WaveformCanvasPro
           onMouseMove={handleMouseMove}
           onMouseLeave={() => {
             if (!edgeDrag) setHoverEdge(null);
+          }}
+          onContextMenu={(e) => {
+            if (!onWaveformContextMenu || duration <= 0) return;
+            e.preventDefault();
+            e.stopPropagation();
+            const rect = e.currentTarget.getBoundingClientRect();
+            const x = e.clientX - rect.left;
+            const timeSec = xToTime(x, rect.width);
+            onWaveformContextMenu({ x: e.clientX, y: e.clientY, timeSec });
           }}
           onWheel={handleWheel}
         />
@@ -814,6 +839,22 @@ export const WaveformCanvas = forwardRef<WaveformCanvasHandle, WaveformCanvasPro
               >
                 <Check size={13} />
                 Keep Range
+              </button>
+              <button
+                className="btn btn-sm"
+                title="Copy transcript text in selected range (Ctrl+C)"
+                onClick={() => onCopyRange(rangeSelection.start, rangeSelection.end)}
+              >
+                <Copy size={13} />
+                Copy Range
+              </button>
+              <button
+                className="btn btn-primary btn-sm"
+                title="Export selected waveform range, respecting current cuts (Ctrl+Alt+E)"
+                onClick={() => onExportRange(rangeSelection.start, rangeSelection.end)}
+              >
+                <Download size={13} />
+                Export Range
               </button>
             </>
           )}

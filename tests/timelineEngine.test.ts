@@ -4,12 +4,16 @@ import {
   buildCliCommandPreview,
   buildFillerWordOverrides,
   buildWordCutOverrides,
+  clipIntervalsToRange,
   computeEffectiveKeptIntervals,
   computeRetimedWords,
   computeTrimmedDuration,
   computeVadKeptIntervals,
+  computeWordSelectionSpan,
   findFillerWordIndices,
+  formatWordsForClipboard,
   generateRetimedSrt,
+  getWordsInTimeRange,
   resolveBatchOutputPath,
 } from '../src/shared/timelineEngine';
 import { DEFAULT_BATCH_CONFIG, DEFAULT_VAD_CONFIG, VadAnalysisData, WordToken } from '../src/shared/types';
@@ -261,5 +265,72 @@ describe('timelineEngine (batch extensions)', () => {
     expect(keptWithManualKeep).toHaveLength(3);
     expect(keptWithManualKeep[1].start).toBeCloseTo(2.8, 2);
     expect(keptWithManualKeep[1].end).toBeCloseTo(3.0, 2);
+  });
+
+  it('clips kept intervals to a selection range while respecting internal cuts', () => {
+    const kept = [
+      { start: 0.5, end: 2.0 },
+      { start: 3.0, end: 5.0 },
+      { start: 6.0, end: 8.0 },
+    ];
+    const clipped = clipIntervalsToRange(kept, { start: 1.2, end: 6.5 });
+    expect(clipped).toEqual([
+      { start: 1.2, end: 2.0 },
+      { start: 3.0, end: 5.0 },
+      { start: 6.0, end: 6.5 },
+    ]);
+
+    // Selection wholly inside a cut gap produces empty kept list
+    expect(clipIntervalsToRange(kept, { start: 2.1, end: 2.9 })).toEqual([]);
+  });
+
+  it('computes word selection span and finds words within a waveform range', () => {
+    const words = [
+      { id: 'w1', text: 'Hello', start: 1.0, end: 1.4 },
+      { id: 'w2', text: 'world', start: 1.5, end: 2.0 },
+      { id: 'w3', text: 'today', start: 3.0, end: 3.6 },
+    ];
+    expect(computeWordSelectionSpan(words, new Set(['w2', 'w3']))).toEqual({
+      start: 1.5,
+      end: 3.6,
+    });
+    expect(computeWordSelectionSpan(words, new Set())).toBeNull();
+
+    const inRange = getWordsInTimeRange(words, { start: 1.3, end: 3.2 });
+    // w1 has only 0.1/0.4 = 25% overlap (excluded); w2 is 100%; w3 has 0.2/0.6 = 33% (excluded)
+    expect(inRange.map((w) => w.id)).toEqual(['w2']);
+  });
+
+  it('formats words for clipboard with editedText, cut filtering, and multi-speaker labels', () => {
+    const words = [
+      { id: 'w1', text: 'Helo', editedText: 'Hello', start: 1.0, end: 1.3, speaker: 'Speaker 1' },
+      { id: 'w2', text: 'um', start: 1.4, end: 1.6, speaker: 'Speaker 1' },
+      { id: 'w3', text: 'world', start: 1.7, end: 2.0, speaker: 'Speaker 1' },
+    ];
+    const kept = [
+      { start: 0.9, end: 1.35 },
+      { start: 1.65, end: 2.1 },
+    ];
+
+    // Default (no respectCuts): keeps exact selected words with editedText
+    expect(formatWordsForClipboard(words)).toBe('Hello um world');
+
+    // respectCuts: skips cut filler word 'um'
+    expect(formatWordsForClipboard(words, { keptIntervals: kept, respectCuts: true })).toBe(
+      'Hello world'
+    );
+
+    // Falls back to all words if every word in the selection is cut
+    expect(
+      formatWordsForClipboard([words[1]], { keptIntervals: kept, respectCuts: true })
+    ).toBe('um');
+
+    // Multi-speaker includes labels and paragraph break
+    const dialogue = [
+      { id: 'd1', text: 'Hi', start: 0.0, end: 0.3, speaker: 'Alice' },
+      { id: 'd2', text: 'there', start: 0.4, end: 0.7, speaker: 'Alice' },
+      { id: 'd3', text: 'Hey!', start: 0.9, end: 1.2, speaker: 'Bob' },
+    ];
+    expect(formatWordsForClipboard(dialogue)).toBe('Alice: Hi there\n\nBob: Hey!');
   });
 });

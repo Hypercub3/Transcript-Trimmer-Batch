@@ -40,6 +40,7 @@ import {
   BatchFileItem,
   BatchJobConfig,
   BatchRunnerSnapshot,
+  BatchTranscriptExportOptions,
   BUILTIN_VAD_PRESETS,
   DEFAULT_BATCH_CONFIG,
   DEFAULT_FILLER_WORDS,
@@ -49,6 +50,7 @@ import {
   PreviousBatchSessionSummary,
   SingleExportPreferences,
   SUPPORTED_STT_LANGUAGES,
+  TranscriptExportTiming,
   VAD_SLIDER_SPECS,
   VadConfig,
   VadPreset,
@@ -57,6 +59,7 @@ import {
   formatBatchOutputFileName,
   formatClockTime,
   formatDurationHuman,
+  getEnabledTranscriptFormats,
   vadConfigsEqual,
 } from '@shared/timelineEngine';
 import {
@@ -78,6 +81,7 @@ import {
 import { MiniTimelineCanvas } from './components/MiniTimelineCanvas';
 import { QueueContextMenu } from './components/QueueContextMenu';
 import { BatchPhraseCutModal } from './components/BatchPhraseCutModal';
+import { BatchExportModal } from './components/BatchExportModal';
 import { SettingsModal } from './components/SettingsModal';
 import { CliModal } from './components/CliModal';
 import { ShortcutsModal } from './components/ShortcutsModal';
@@ -232,6 +236,10 @@ export default function App() {
     loadSidebarCollapsed()
   );
   const [phraseCutItems, setPhraseCutItems] = useState<BatchFileItem[] | null>(null);
+  const [exportModalState, setExportModalState] = useState<{
+    items: BatchFileItem[];
+    initialTranscriptsOnly?: boolean;
+  } | null>(null);
   const [renameModalItem, setRenameModalItem] = useState<BatchFileItem | null>(null);
   const auditionAudioRef = useRef<HTMLAudioElement | null>(null);
   const [auditionState, setAuditionState] = useState<{
@@ -499,6 +507,9 @@ export default function App() {
         ...prev,
         ...(s.lastBatchConfig ?? {}),
         workflowMode: 'trim-export',
+        transcriptsOnly: Boolean(s.lastBatchConfig?.transcriptsOnly),
+        transcriptTiming:
+          s.lastBatchConfig?.transcriptTiming === 'original' ? 'original' : 'retimed',
         vadConfig: {
           ...prev.vadConfig,
           ...(s.lastBatchConfig?.vadConfig ?? {}),
@@ -564,6 +575,9 @@ export default function App() {
         ...prev,
         ...restored.config,
         workflowMode: 'trim-export',
+        transcriptsOnly: Boolean(restored.config.transcriptsOnly),
+        transcriptTiming:
+          restored.config.transcriptTiming === 'original' ? 'original' : 'retimed',
         vadConfig: { ...prev.vadConfig, ...restored.config.vadConfig },
         transcribeOptions: { ...prev.transcribeOptions, ...restored.config.transcribeOptions },
         exportTranscripts: { ...prev.exportTranscripts, ...restored.config.exportTranscripts },
@@ -713,6 +727,9 @@ export default function App() {
           ...prev,
           ...loaded.config,
           workflowMode: 'trim-export',
+          transcriptsOnly: Boolean(loaded.config.transcriptsOnly),
+          transcriptTiming:
+            loaded.config.transcriptTiming === 'original' ? 'original' : 'retimed',
           vadConfig: { ...prev.vadConfig, ...loaded.config.vadConfig },
           transcribeOptions: { ...prev.transcribeOptions, ...loaded.config.transcribeOptions },
           exportTranscripts: { ...prev.exportTranscripts, ...loaded.config.exportTranscripts },
@@ -1033,6 +1050,23 @@ export default function App() {
       );
       const shouldRerunCompleted = pendingTargets.length === 0;
 
+      if (config.transcriptsOnly) {
+        if (getEnabledTranscriptFormats(config.exportTranscripts).length === 0) {
+          showToast(
+            'Select at least one transcript format (TXT, SRT, VTT, or JSON) in Output & Execution.',
+            true
+          );
+          return;
+        }
+        if (!config.transcribeEnabled && targets.every((i) => !i.hasTranscript)) {
+          showToast(
+            'No targeted files have transcripts yet. Click Transcribe first or enable "Auto in Batch" under OpenRouter STT.',
+            true
+          );
+          return;
+        }
+      }
+
       if (
         config.transcribeEnabled &&
         !settings.hasApiKey &&
@@ -1195,6 +1229,25 @@ export default function App() {
     [config.vadConfig, showToast, snapshot.running]
   );
 
+  const handleClearManualOverrides = useCallback(
+    async (targetItems: BatchFileItem[]) => {
+      if (snapshot.running) return;
+      const withOverrides = targetItems.filter((i) => i.manualOverrideCount > 0);
+      if (withOverrides.length === 0) return;
+      const res = await window.batchApi.clearManualOverrides(
+        withOverrides.map((i) => i.id),
+        config.vadConfig
+      );
+      setSnapshot(res.snapshot);
+      if (res.filesUpdated > 0) {
+        showToast(
+          `Cleared ${res.overridesCleared} manual override${res.overridesCleared === 1 ? '' : 's'} across ${res.filesUpdated} file${res.filesUpdated === 1 ? '' : 's'}.`
+        );
+      }
+    },
+    [config.vadConfig, showToast, snapshot.running]
+  );
+
   const handleAnalyzeVad = useCallback(
     async (explicitItems: BatchFileItem[]) => {
       if (snapshot.running || explicitItems.length === 0) return;
@@ -1245,6 +1298,96 @@ export default function App() {
           `Cut ${res.wordsCut} occurrence${res.wordsCut === 1 ? '' : 's'} of "${phrase}" across ${res.filesUpdated} file${res.filesUpdated === 1 ? '' : 's'}.`
         );
       }
+    },
+    [config.vadConfig, showToast, snapshot.running]
+  );
+
+  const handleExportSelectedBatch = useCallback(
+    async (targetItems: BatchFileItem[], overrideConfig: BatchJobConfig) => {
+      if (snapshot.running || targetItems.length === 0) return;
+
+      if (
+        overrideConfig.transcribeEnabled &&
+        !settings.hasApiKey &&
+        targetItems.some((i) => !i.isProject && !i.hasTranscript)
+      ) {
+        showToast(
+          'OpenRouter API key required when transcription is enabled. Opening Settings...',
+          true
+        );
+        setShowSettingsModal(true);
+        return;
+      }
+
+      try {
+        await window.batchApi.startBatch(overrideConfig, {
+          rerunCompleted: true,
+          itemIds: targetItems.map((i) => i.id),
+          persistConfig: false,
+        });
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), true);
+      }
+    },
+    [settings.hasApiKey, showToast, snapshot.running]
+  );
+
+  const handleExportBatchTranscripts = useCallback(
+    async (
+      targetItems: BatchFileItem[],
+      options: Omit<BatchTranscriptExportOptions, 'batchVadConfig'>
+    ) => {
+      if (snapshot.running || targetItems.length === 0) return;
+      const res = await window.batchApi.exportBatchTranscripts(
+        targetItems.map((i) => i.id),
+        {
+          ...options,
+          batchVadConfig: config.vadConfig,
+        }
+      );
+      setSnapshot(res.snapshot);
+
+      const firstWritten = res.writtenPaths[0];
+      if (res.filesExported === 0) {
+        if (res.filesSkipped > 0) {
+          showToast(
+            `Skipped ${res.filesSkipped} file${res.filesSkipped === 1 ? '' : 's'} (transcript files already exist).`
+          );
+        } else if (res.filesEmptySpeech > 0) {
+          showToast(
+            `Skipped ${res.filesEmptySpeech} file${res.filesEmptySpeech === 1 ? '' : 's'} with 0s kept speech. Switch to Original Timeline to export uncut transcripts.`,
+            true
+          );
+        } else {
+          showToast('No transcribed files found to export.', true);
+        }
+        return;
+      }
+
+      const notes: string[] = [];
+      if (res.filesSkipped > 0) notes.push(`${res.filesSkipped} skipped`);
+      if (res.filesMissingTranscript > 0) notes.push(`${res.filesMissingTranscript} untranscribed`);
+      if (res.filesEmptySpeech > 0) notes.push(`${res.filesEmptySpeech} empty`);
+      const suffix = notes.length > 0 ? ` (${notes.join(', ')})` : '';
+      const msg =
+        res.writtenPaths.length === 1
+          ? `Exported ${firstWritten.split(/[\\/]/).pop() || firstWritten}${suffix}.`
+          : `Exported ${res.writtenPaths.length} transcript files for ${res.filesExported} recording${res.filesExported === 1 ? '' : 's'}${suffix}.`;
+
+      showToast(
+        msg,
+        false,
+        firstWritten
+          ? {
+              label: 'Show in Explorer',
+              onClick: () => {
+                window.batchApi.showInFolder(firstWritten).then((openRes) => {
+                  if (!openRes.opened && openRes.error) showToast(openRes.error, true);
+                });
+              },
+            }
+          : undefined
+      );
     },
     [config.vadConfig, showToast, snapshot.running]
   );
@@ -1669,6 +1812,7 @@ export default function App() {
         showShortcutsModal ||
         confirmDialog ||
         phraseCutItems ||
+        exportModalState ||
         renameModalItem
       ) {
         return;
@@ -1817,6 +1961,7 @@ export default function App() {
     inspectedItem,
     isMultiSelect,
     phraseCutItems,
+    exportModalState,
     renameModalItem,
     selectedIds.length,
     selectedItems,
@@ -1870,7 +2015,7 @@ export default function App() {
   };
 
   const handleSavePresetDirect = useCallback(
-    async (name: string, vadCfg: VadConfig) => {
+    async (name: string, vadCfg: VadConfig, selectInBatch = false): Promise<void> => {
       const nextPreset: VadPreset = {
         id: makePresetId(),
         name,
@@ -1880,6 +2025,9 @@ export default function App() {
         customPresets: [...settings.customPresets, nextPreset],
       });
       setSettings(updated);
+      if (selectInBatch) {
+        setConfig((prev) => ({ ...prev, vadPresetId: nextPreset.id }));
+      }
       showToast(`Saved custom preset "${name}".`);
     },
     [settings.customPresets, showToast]
@@ -1888,7 +2036,7 @@ export default function App() {
   const handleSaveCustomPreset = async () => {
     const name = savingPresetName.trim();
     if (!name) return;
-    await handleSavePresetDirect(name, config.vadConfig);
+    await handleSavePresetDirect(name, config.vadConfig, true);
     setSavingPresetName('');
     setShowSavePreset(false);
   };
@@ -1917,8 +2065,19 @@ export default function App() {
     const sample = inspectedItem ?? snapshot.items[0];
     const rawName = sample?.fileName ?? 'recording.wav';
     const baseName = rawName.replace(/\.[^.]+$/, '') || 'recording';
+    if (config.transcriptsOnly) {
+      const firstTx = getEnabledTranscriptFormats(config.exportTranscripts)[0] ?? 'txt';
+      return formatBatchOutputFileName(baseName, config.namingPattern, firstTx);
+    }
     return formatBatchOutputFileName(baseName, config.namingPattern, config.audioFormat);
-  }, [inspectedItem, snapshot.items, config.namingPattern, config.audioFormat]);
+  }, [
+    inspectedItem,
+    snapshot.items,
+    config.transcriptsOnly,
+    config.exportTranscripts,
+    config.namingPattern,
+    config.audioFormat,
+  ]);
 
   const enabledTranscriptExts = useMemo(
     () =>
@@ -1947,6 +2106,8 @@ export default function App() {
       normalizeLoudness: config.normalizeLoudness,
       targetLufs: config.targetLufs,
       exportTranscripts: { ...config.exportTranscripts },
+      transcriptOnly: config.transcriptsOnly,
+      transcriptTiming: config.transcriptTiming,
       autoCloseOnComplete: true,
     };
   }, [
@@ -1957,6 +2118,8 @@ export default function App() {
     config.normalizeLoudness,
     config.targetLufs,
     config.exportTranscripts,
+    config.transcriptsOnly,
+    config.transcriptTiming,
   ]);
 
   const handleOpenPathWithFeedback = useCallback(
@@ -2266,8 +2429,18 @@ export default function App() {
                     </optgroup>
                   )}
                 </select>
+                <button
+                  type="button"
+                  className="btn btn-icon"
+                  title="Save current settings as custom preset"
+                  disabled={snapshot.running}
+                  onClick={() => setShowSavePreset((v) => !v)}
+                >
+                  <Save size={13} />
+                </button>
                 {currentPreset && !currentPreset.builtin && (
                   <button
+                    type="button"
                     className="btn btn-icon btn-danger"
                     title="Delete custom preset"
                     disabled={snapshot.running}
@@ -2277,6 +2450,44 @@ export default function App() {
                   </button>
                 )}
               </div>
+              {showSavePreset && (
+                <div className="row-gap" style={{ marginTop: 6 }}>
+                  <input
+                    className="input"
+                    style={{ flex: 1, height: 28 }}
+                    placeholder="Preset name..."
+                    value={savingPresetName}
+                    disabled={snapshot.running}
+                    autoFocus
+                    onChange={(e) => setSavingPresetName(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        void handleSaveCustomPreset();
+                      } else if (e.key === 'Escape') {
+                        e.preventDefault();
+                        setShowSavePreset(false);
+                      }
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-primary"
+                    disabled={snapshot.running || !savingPresetName.trim()}
+                    onClick={() => void handleSaveCustomPreset()}
+                  >
+                    Save
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-icon"
+                    title="Cancel"
+                    onClick={() => setShowSavePreset(false)}
+                  >
+                    <X size={12} />
+                  </button>
+                </div>
+              )}
             </div>
 
             {customVadCount > 0 && (
@@ -2347,36 +2558,6 @@ export default function App() {
                     </div>
                   );
                 })}
-
-                {!showSavePreset ? (
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    onClick={() => setShowSavePreset(true)}
-                  >
-                    <Save size={12} />
-                    Save as Custom Preset
-                  </button>
-                ) : (
-                  <div className="row-gap">
-                    <input
-                      className="input"
-                      style={{ flex: 1, height: 26 }}
-                      placeholder="Preset name..."
-                      value={savingPresetName}
-                      onChange={(e) => setSavingPresetName(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter') handleSaveCustomPreset();
-                      }}
-                    />
-                    <button className="btn btn-sm btn-primary" onClick={handleSaveCustomPreset}>
-                      Save
-                    </button>
-                    <button className="btn btn-sm" onClick={() => setShowSavePreset(false)}>
-                      <X size={12} />
-                    </button>
-                  </div>
-                )}
               </div>
             )}
 
@@ -2664,80 +2845,154 @@ export default function App() {
 
             {sidebarCollapsed.output ? (
               <div className="sidebar-collapsed-summary">
-                {config.audioFormat.toUpperCase()}
-                {isLossy ? ` ${config.bitrateKbps}k` : ''}
-                {config.normalizeLoudness ? ` · ${config.targetLufs} LUFS` : ''}
-                {enabledTranscriptExts.length > 0 ? ` · ${enabledTranscriptExts.join(', ')}` : ''} ·{' '}
-                {config.maxWorkers}w
+                {config.transcriptsOnly ? (
+                  <>
+                    Transcripts only
+                    {config.transcriptTiming === 'original' ? ' (Original)' : ''}
+                    {enabledTranscriptExts.length > 0 ? ` · ${enabledTranscriptExts.join(', ')}` : ''} ·{' '}
+                    {config.maxWorkers}w
+                  </>
+                ) : (
+                  <>
+                    {config.audioFormat.toUpperCase()}
+                    {isLossy ? ` ${config.bitrateKbps}k` : ''}
+                    {config.normalizeLoudness ? ` · ${config.targetLufs} LUFS` : ''}
+                    {enabledTranscriptExts.length > 0 ? ` · ${enabledTranscriptExts.join(', ')}` : ''} ·{' '}
+                    {config.maxWorkers}w
+                  </>
+                )}
               </div>
             ) : (
               <>
+                <div className="mode-toggle-pill export-mode-pill" role="tablist" aria-label="Batch output type">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={!config.transcriptsOnly}
+                    className={`mode-toggle-btn ${!config.transcriptsOnly ? 'active' : ''}`}
+                    disabled={snapshot.running}
+                    onClick={() =>
+                      setConfig((prev) => ({
+                        ...prev,
+                        transcriptsOnly: false,
+                      }))
+                    }
+                  >
+                    Audio + Transcripts
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={config.transcriptsOnly}
+                    className={`mode-toggle-btn ${config.transcriptsOnly ? 'active' : ''}`}
+                    disabled={snapshot.running}
+                    title="Skip FFmpeg audio rendering and export only the selected transcript files"
+                    onClick={() =>
+                      setConfig((prev) => {
+                        const hasAnyTx = getEnabledTranscriptFormats(prev.exportTranscripts).length > 0;
+                        return {
+                          ...prev,
+                          transcriptsOnly: true,
+                          exportTranscripts: hasAnyTx
+                            ? prev.exportTranscripts
+                            : { ...prev.exportTranscripts, txt: true },
+                        };
+                      })
+                    }
+                  >
+                    Transcripts Only
+                  </button>
+                </div>
 
-            <div className="two-col">
-              <div className="form-field">
-                <label className="form-label">Audio Format</label>
+                {!config.transcriptsOnly ? (
+                  <>
+                    <div className="two-col">
+                      <div className="form-field">
+                        <label className="form-label">Audio Format</label>
+                        <select
+                          className="select"
+                          disabled={snapshot.running}
+                          value={config.audioFormat}
+                          onChange={(e) =>
+                            setConfig((prev) => ({
+                              ...prev,
+                              audioFormat: e.target.value as AudioExportFormat,
+                            }))
+                          }
+                        >
+                          <option value="mp3">MP3</option>
+                          <option value="wav">WAV (Lossless)</option>
+                          <option value="m4a">M4A (AAC)</option>
+                          <option value="flac">FLAC (Lossless)</option>
+                          <option value="ogg">OGG (Vorbis)</option>
+                        </select>
+                      </div>
+                      <div className="form-field">
+                        <label className="form-label">Bitrate</label>
+                        <select
+                          className="select"
+                          disabled={snapshot.running || !isLossy}
+                          value={config.bitrateKbps}
+                          onChange={(e) =>
+                            setConfig((prev) => ({ ...prev, bitrateKbps: Number(e.target.value) }))
+                          }
+                        >
+                          <option value={96}>96 kbps (Compact Speech)</option>
+                          <option value={128}>128 kbps</option>
+                          <option value={192}>192 kbps</option>
+                          <option value={256}>256 kbps</option>
+                          <option value={320}>320 kbps</option>
+                        </select>
+                      </div>
+                    </div>
+
+                    <div className="form-field">
+                      <label className="form-label">Loudness Normalization (EBU R128)</label>
+                      <select
+                        className="select"
+                        disabled={snapshot.running}
+                        value={config.normalizeLoudness ? String(config.targetLufs) : 'off'}
+                        onChange={(e) => {
+                          const v = e.target.value;
+                          setConfig((prev) => ({
+                            ...prev,
+                            normalizeLoudness: v !== 'off',
+                            targetLufs: v !== 'off' ? Number(v) : prev.targetLufs,
+                          }));
+                        }}
+                      >
+                        <option value="off">Off (Original gain)</option>
+                        <option value="-16">-16 LUFS (Podcasts — Recommended)</option>
+                        <option value="-14">-14 LUFS (YouTube / Streaming)</option>
+                        <option value="-19">-19 LUFS (Mono Speech)</option>
+                        <option value="-23">-23 LUFS (Broadcast)</option>
+                      </select>
+                    </div>
+                  </>
+                ) : (
+                  <div className="form-field">
+                    <label className="form-label">Transcript Content &amp; Timing</label>
                     <select
                       className="select"
                       disabled={snapshot.running}
-                      value={config.audioFormat}
+                      value={config.transcriptTiming}
                       onChange={(e) =>
                         setConfig((prev) => ({
                           ...prev,
-                          audioFormat: e.target.value as AudioExportFormat,
+                          transcriptTiming: e.target.value as TranscriptExportTiming,
                         }))
                       }
                     >
-                      <option value="mp3">MP3</option>
-                      <option value="wav">WAV (Lossless)</option>
-                      <option value="m4a">M4A (AAC)</option>
-                      <option value="flac">FLAC (Lossless)</option>
-                      <option value="ogg">OGG (Vorbis)</option>
+                      <option value="retimed">Edited &amp; Re-timed (matches cuts)</option>
+                      <option value="original">Original Timeline (uncut, original times)</option>
                     </select>
                   </div>
-                  <div className="form-field">
-                    <label className="form-label">Bitrate</label>
-                    <select
-                      className="select"
-                      disabled={snapshot.running || !isLossy}
-                      value={config.bitrateKbps}
-                      onChange={(e) =>
-                        setConfig((prev) => ({ ...prev, bitrateKbps: Number(e.target.value) }))
-                      }
-                    >
-                      <option value={96}>96 kbps (Compact Speech)</option>
-                      <option value={128}>128 kbps</option>
-                      <option value={192}>192 kbps</option>
-                      <option value={256}>256 kbps</option>
-                      <option value={320}>320 kbps</option>
-                    </select>
-                  </div>
-                </div>
+                )}
 
                 <div className="form-field">
-                  <label className="form-label">Loudness Normalization (EBU R128)</label>
-                  <select
-                    className="select"
-                    disabled={snapshot.running}
-                    value={config.normalizeLoudness ? String(config.targetLufs) : 'off'}
-                    onChange={(e) => {
-                      const v = e.target.value;
-                      setConfig((prev) => ({
-                        ...prev,
-                        normalizeLoudness: v !== 'off',
-                        targetLufs: v !== 'off' ? Number(v) : prev.targetLufs,
-                      }));
-                    }}
-                  >
-                    <option value="off">Off (Original gain)</option>
-                    <option value="-16">-16 LUFS (Podcasts — Recommended)</option>
-                    <option value="-14">-14 LUFS (YouTube / Streaming)</option>
-                    <option value="-19">-19 LUFS (Mono Speech)</option>
-                    <option value="-23">-23 LUFS (Broadcast)</option>
-                  </select>
-                </div>
-
-                <div className="form-field">
-                  <span className="form-label">Re-timed Transcripts</span>
+                  <span className="form-label">
+                    {config.transcriptsOnly ? 'Transcript Formats (no audio rendered)' : 'Re-timed Transcripts'}
+                  </span>
                   <div className="tx-grid">
                     {(['txt', 'srt', 'vtt', 'json'] as const).map((ext) => (
                       <label key={ext} className="tx-chip">
@@ -2759,11 +3014,13 @@ export default function App() {
                       </label>
                     ))}
                   </div>
-                  {!config.transcribeEnabled && !snapshot.items.some((i) => i.hasTranscript) && (
+                  {config.transcriptsOnly && enabledTranscriptExts.length === 0 ? (
+                    <div className="warn-micro">Select at least one transcript format.</div>
+                  ) : !config.transcribeEnabled && !snapshot.items.some((i) => i.hasTranscript) ? (
                     <div className="check-sub">
                       Applies to transcribed files &amp; .ttrim projects with transcripts.
                     </div>
-                  )}
+                  ) : null}
                 </div>
 
             <label className="check-row compact">
@@ -2915,15 +3172,25 @@ export default function App() {
                       ? snapshot.paused
                         ? 'Paused'
                         : 'Running...'
-                      : isMultiSelect
-                        ? stats.pendingTargetCount > 0
-                          ? `Run Selected (${stats.pendingTargetCount})`
-                          : `Re-run Selected (${stats.completedTargetCount})`
-                        : stats.pendingTargetCount > 0
-                          ? `Run Batch (${stats.pendingTargetCount})`
-                          : stats.completedTargetCount > 0
-                            ? `Re-run Batch (${stats.completedTargetCount})`
-                            : 'Run Batch (0)'}
+                      : config.transcriptsOnly
+                        ? isMultiSelect
+                          ? stats.pendingTargetCount > 0
+                            ? `Export Transcripts (${stats.pendingTargetCount})`
+                            : `Re-export Transcripts (${stats.completedTargetCount})`
+                          : stats.pendingTargetCount > 0
+                            ? `Export Transcripts (${stats.pendingTargetCount})`
+                            : stats.completedTargetCount > 0
+                              ? `Re-export Transcripts (${stats.completedTargetCount})`
+                              : 'Export Transcripts (0)'
+                        : isMultiSelect
+                          ? stats.pendingTargetCount > 0
+                            ? `Run Selected (${stats.pendingTargetCount})`
+                            : `Re-run Selected (${stats.completedTargetCount})`
+                          : stats.pendingTargetCount > 0
+                            ? `Run Batch (${stats.pendingTargetCount})`
+                            : stats.completedTargetCount > 0
+                              ? `Re-run Batch (${stats.completedTargetCount})`
+                              : 'Run Batch (0)'}
                   </span>
                 </button>
 
@@ -3806,6 +4073,7 @@ export default function App() {
               y={contextMenu.y}
               items={selectedItems}
               running={snapshot.running}
+              transcriptsOnly={config.transcriptsOnly}
               presets={allPresets}
               transcribeEstCost={stats.selectionSummary.transcribeEstCost}
               retranscribeEstCost={stats.selectionSummary.retranscribeEstCost}
@@ -3813,6 +4081,12 @@ export default function App() {
               onOpenEditor={(id) => void handleOpenInEditor(id)}
               onRenameItem={(item) => setRenameModalItem(item)}
               onRunSelected={(items) => void handleRunBatch(items)}
+              onExportSelected={(items) =>
+                setExportModalState({ items, initialTranscriptsOnly: undefined })
+              }
+              onExportTranscripts={(items) =>
+                setExportModalState({ items, initialTranscriptsOnly: true })
+              }
               onAnalyzeVadSelected={(items) => void handleAnalyzeVad(items)}
               onTranscribeSelected={(items) => void handleTranscribeAll(items)}
               onRetranscribeSelected={(items) => void handleTranscribeAll(items, { force: true })}
@@ -3820,6 +4094,7 @@ export default function App() {
               onOpenPhraseCut={(items) => setPhraseCutItems(items)}
               onApplyVadPreset={(items, preset) => void handleApplyVadPresetToItems(items, preset)}
               onResetVadToBatch={(items) => void handleResetVadToBatchItems(items)}
+              onClearManualOverrides={(items) => void handleClearManualOverrides(items)}
               onResetStatusToQueued={(items) => void handleResetStatusItems(items)}
               onShowInExplorer={handleShowInFolderWithFeedback}
               onRemoveItems={handleRemoveItems}
@@ -3831,6 +4106,21 @@ export default function App() {
               items={phraseCutItems}
               onClose={() => setPhraseCutItems(null)}
               onCutPhrase={(phrase) => handleCutPhraseInItems(phraseCutItems, phrase)}
+            />
+          )}
+
+          {exportModalState && (
+            <BatchExportModal
+              items={exportModalState.items}
+              config={config}
+              initialTranscriptsOnly={exportModalState.initialTranscriptsOnly}
+              onClose={() => setExportModalState(null)}
+              onExportBatch={(overrideConfig) =>
+                void handleExportSelectedBatch(exportModalState.items, overrideConfig)
+              }
+              onExportTranscriptsDirect={(opts) =>
+                handleExportBatchTranscripts(exportModalState.items, opts)
+              }
             />
           )}
 

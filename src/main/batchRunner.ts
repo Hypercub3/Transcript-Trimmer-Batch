@@ -5,6 +5,8 @@ import {
   BatchFileItem,
   BatchJobConfig,
   BatchRunnerSnapshot,
+  BatchTranscriptExportOptions,
+  BatchTranscriptExportResult,
   EditorSavePatch,
   ManualOverride,
   MediaInfo,
@@ -16,6 +18,8 @@ import {
   TimeInterval,
   TranscribeOptions,
   TranscriptData,
+  TranscriptExportTiming,
+  TranscriptFormatKey,
   VadAnalysisData,
   VadConfig,
   WaveformData,
@@ -23,7 +27,7 @@ import {
 import {
   buildFillerWordOverrides,
   computeEffectiveKeptIntervals,
-  computeRetimedWords,
+  computeTranscriptWordsForExport,
   computeTrimmedDuration,
   findFillerWordIndices,
   formatDurationHuman,
@@ -31,8 +35,10 @@ import {
   generateRetimedSrt,
   generateRetimedTxt,
   generateRetimedVtt,
+  getEnabledTranscriptFormats,
   hasCustomEditorEdits,
   resolveBatchOutputPath,
+  resolveBatchTranscriptOutputPaths,
 } from '../shared/timelineEngine';
 import { validateRenamedFileName } from '../shared/fileRename';
 import {
@@ -1163,6 +1169,64 @@ export class BatchRunner {
   }
 
   /**
+   * Clear all manual cut/keep overrides (including filler and phrase cuts) on the specified
+   * queue items while preserving cached VAD, transcripts, custom VAD, and word typo fixes.
+   */
+  clearManualOverridesInItems(
+    itemIds: string[],
+    batchVadConfig: VadConfig
+  ): { filesUpdated: number; overridesCleared: number; snapshot: BatchRunnerSnapshot } {
+    if (this.running || itemIds.length === 0) {
+      return { filesUpdated: 0, overridesCleared: 0, snapshot: this.getSnapshot() };
+    }
+
+    const idSet = new Set(itemIds);
+    let filesUpdated = 0;
+    let overridesCleared = 0;
+
+    for (const item of this.items) {
+      if (!idSet.has(item.id) || item.status === 'running') continue;
+      const state = this.workStates.get(item.id);
+      const count = state ? state.manualOverrides.length : item.manualOverrideCount;
+      if (count === 0) continue;
+
+      this.editorSessionMeta.delete(item.id);
+      if (state) {
+        state.manualOverrides = [];
+      }
+      item.manualOverrideCount = 0;
+      item.fillersCutCount = 0;
+      this.recomputeItemPreview(item, batchVadConfig);
+
+      if (item.status === 'done' || item.status === 'skipped' || item.status === 'warning') {
+        item.edited = true;
+        item.status = 'queued';
+        item.stage = 'Edited · overrides cleared';
+        item.percent = 0;
+        item.log = `Cleared ${count} manual override${count === 1 ? '' : 's'}. Ready to re-export.`;
+      } else if (
+        item.edited &&
+        !item.isProject &&
+        item.outputs.length === 0 &&
+        !item.hasCustomVad &&
+        item.wordEditCount === 0
+      ) {
+        item.edited = false;
+        item.stage = this.buildDefaultQueuedStage(item, state);
+        item.log = this.buildDefaultQueuedLog(item, state);
+      } else {
+        item.log = `Cleared ${count} manual override${count === 1 ? '' : 's'}.`;
+      }
+
+      filesUpdated++;
+      overridesCleared += count;
+    }
+
+    if (filesUpdated > 0) this.emit();
+    return { filesUpdated, overridesCleared, snapshot: this.getSnapshot() };
+  }
+
+  /**
    * Pin a custom VAD configuration onto one or more queue items (protecting them from Batch VAD changes).
    */
   applyCustomVadToItems(
@@ -1586,6 +1650,16 @@ export class BatchRunner {
 
     if (queue.length === 0) {
       return this.getSnapshot();
+    }
+
+    if (
+      config.workflowMode !== 'prep-ttrim' &&
+      config.transcriptsOnly &&
+      getEnabledTranscriptFormats(config.exportTranscripts).length === 0
+    ) {
+      throw new Error(
+        'Select at least one transcript format (TXT, SRT, VTT, or JSON) to export transcripts.'
+      );
     }
 
     const needsApiKey =
@@ -2067,9 +2141,14 @@ export class BatchRunner {
     // If the user explicitly edited this file in the editor, overwrite stale outputs instead of skipping
     const effectiveCollision =
       item.edited && config.collisionPolicy === 'skip' ? 'overwrite' : config.collisionPolicy;
+    const transcriptsOnly = Boolean(config.transcriptsOnly) && config.workflowMode !== 'prep-ttrim';
+    const transcriptTiming: TranscriptExportTiming =
+      config.transcriptTiming === 'original' ? 'original' : 'retimed';
 
     let audioTargetPath = '';
     let ttrimTargetPath = '';
+    let transcriptTargetPaths: Partial<Record<TranscriptFormatKey, string>> | undefined;
+    let existingTranscriptPaths: string[] = [];
 
     if (config.workflowMode === 'prep-ttrim') {
       const ttrimRes = resolveBatchOutputPath({
@@ -2094,6 +2173,48 @@ export class BatchRunner {
         return;
       }
       ttrimTargetPath = ttrimRes.targetPath;
+    } else if (transcriptsOnly) {
+      const txRes = resolveBatchTranscriptOutputPaths({
+        outputRootDir: config.outputDir,
+        sourceDir,
+        relativeDir: item.relativeDir,
+        baseName,
+        formats: config.exportTranscripts,
+        namingPattern: config.namingPattern,
+        preserveSubfolders: config.preserveSubfolders,
+        collisionPolicy: effectiveCollision,
+        existsSync: fs.existsSync,
+        joinPath: path.join,
+      });
+      if (txRes.skipped) {
+        item.status = 'skipped';
+        item.stage = 'Skipped (output exists)';
+        item.percent = 100;
+        item.outputs = txRes.existingPaths;
+        item.log = `Skipped because transcript output already exists (collision policy: Skip).`;
+        this.opts.onLog?.(`[SKIP] ${item.fileName} -> transcript outputs already exist`);
+        return;
+      }
+      audioTargetPath = txRes.basePath;
+      transcriptTargetPaths = txRes.targetPaths;
+      existingTranscriptPaths = txRes.existingPaths;
+      if (config.alsoSaveTtrim) {
+        const ttrimCompanionRes = resolveBatchOutputPath({
+          outputRootDir: config.outputDir,
+          sourceDir,
+          relativeDir: item.relativeDir,
+          baseName,
+          extension: '.ttrim',
+          namingPattern: '{name}',
+          preserveSubfolders: config.preserveSubfolders,
+          collisionPolicy: effectiveCollision,
+          existsSync: fs.existsSync,
+          joinPath: path.join,
+        });
+        if (!ttrimCompanionRes.skipped) {
+          ttrimTargetPath = ttrimCompanionRes.targetPath;
+        }
+      }
     } else {
       const audioRes = resolveBatchOutputPath({
         outputRootDir: config.outputDir,
@@ -2137,6 +2258,22 @@ export class BatchRunner {
     }
 
     let state = this.workStates.get(item.id);
+
+    // Early guard in Transcripts Only mode when no transcript exists and Auto in Batch STT is off
+    if (
+      transcriptsOnly &&
+      !config.transcribeEnabled &&
+      (!state?.transcript || state.transcript.words.length === 0)
+    ) {
+      item.status = 'warning';
+      item.stage = 'Skipped · no transcript';
+      item.percent = 100;
+      item.log =
+        'No cached transcript available. Enable OpenRouter STT ("Auto in Batch") or click Transcribe first to export transcripts.';
+      this.opts.onLog?.(`[WARN] ${item.fileName}: no transcript available for transcript-only export.`);
+      return;
+    }
+
     const needsWaveform = config.workflowMode === 'prep-ttrim' || config.alsoSaveTtrim;
 
     // 1. Probe duration if not yet probed
@@ -2150,11 +2287,18 @@ export class BatchRunner {
       item.durationSec = totalDuration;
     }
 
-    // 2. Decode PCM + Silero VAD (skip if cached from editor or previous attempt)
+    // 2. Decode PCM + Silero VAD (skip if cached, or if exporting an original-timeline transcript without needing VAD)
     let vad: VadAnalysisData | null = state?.vad ?? null;
     let waveform: WaveformData | null = state?.waveform ?? null;
+    const needsVad =
+      !transcriptsOnly ||
+      transcriptTiming === 'retimed' ||
+      config.alsoSaveTtrim ||
+      (!state?.transcript &&
+        config.transcribeEnabled &&
+        (Boolean(config.transcribeOptions.trimSilenceBeforeTranscribe) || totalDuration > 420));
 
-    if (!vad || (needsWaveform && !waveform)) {
+    if ((needsVad && !vad) || (needsWaveform && !waveform)) {
       item.stage = 'Decoding 16 kHz PCM...';
       item.percent = 10;
       this.emit();
@@ -2168,7 +2312,7 @@ export class BatchRunner {
         waveform = computeWaveformPeaks(pcm, 16000, totalDuration);
       }
 
-      if (!vad) {
+      if (needsVad && !vad) {
         item.stage = 'Silero VAD v5 (0%)';
         item.percent = 20;
         this.emit();
@@ -2201,7 +2345,7 @@ export class BatchRunner {
         projectPath: state?.projectPath ?? item.projectPath,
       };
       this.workStates.set(item.id, state);
-      item.cachedVad = true;
+      item.cachedVad = Boolean(vad);
       this.emit();
     }
 
@@ -2360,6 +2504,80 @@ export class BatchRunner {
       return;
     }
 
+    if (transcriptsOnly) {
+      if (!effectiveTranscript || effectiveTranscript.words.length === 0) {
+        item.status = 'warning';
+        item.edited = false;
+        item.stage = 'Skipped · empty transcript';
+        item.percent = 100;
+        item.log = 'Transcription returned 0 words; skipped writing empty transcript files.';
+        this.opts.onLog?.(`[WARN] ${item.fileName}: 0 transcript words, skipped export.`);
+        return;
+      }
+
+      if (transcriptTiming === 'retimed' && keptIntervals.length === 0) {
+        const maxProb = vad ? Math.max(0, ...vad.probabilities) : 0;
+        item.status = 'warning';
+        item.edited = false;
+        item.stage = 'Skipped · 0s speech';
+        item.percent = 100;
+        item.trimmedDurationSec = 0;
+        item.log = `Silero VAD detected 0 speech segments above startThreshold ${effectiveVadConfig.startThreshold.toFixed(2)} (peak probability ${maxProb.toFixed(2)}). Switch to Original timing or adjust thresholds.`;
+        this.opts.onLog?.(`[WARN] ${item.fileName}: 0s speech detected, skipped retimed transcript export.`);
+        return;
+      }
+
+      item.stage = 'Writing transcripts...';
+      item.percent = 88;
+      this.emit();
+
+      const exportIntervals =
+        transcriptTiming === 'original'
+          ? [{ start: 0, end: Math.max(totalDuration, effectiveTranscript.words[effectiveTranscript.words.length - 1]?.end ?? 0) }]
+          : keptIntervals;
+      const exportCrossfadeSec = transcriptTiming === 'original' ? 0 : crossfadeSec;
+
+      const txPaths = await writeTranscriptOutputs(
+        audioTargetPath,
+        effectiveTranscript,
+        exportIntervals,
+        exportCrossfadeSec,
+        config.exportTranscripts,
+        {
+          timing: transcriptTiming,
+          targetPaths: transcriptTargetPaths,
+        }
+      );
+
+      const writtenOutputs: string[] = [...existingTranscriptPaths, ...txPaths];
+
+      if (config.alsoSaveTtrim && ttrimTargetPath) {
+        item.stage = 'Saving .ttrim project...';
+        item.percent = 96;
+        this.emit();
+        await saveProjectFile(ttrimTargetPath, buildProjectData());
+        item.projectPath = ttrimTargetPath;
+        writtenOutputs.push(ttrimTargetPath);
+      }
+
+      const exportedWordCount = computeTranscriptWordsForExport(
+        effectiveTranscript.words,
+        exportIntervals,
+        exportCrossfadeSec,
+        transcriptTiming
+      ).length;
+
+      item.outputs = writtenOutputs;
+      item.edited = false;
+      item.status = 'done';
+      item.stage = 'Transcripts exported';
+      item.percent = 100;
+      const timingNote = transcriptTiming === 'original' ? 'original uncut timing' : 're-timed to edits';
+      item.log = `Exported ${txPaths.length} transcript file${txPaths.length === 1 ? '' : 's'} (${timingNote}, ${exportedWordCount.toLocaleString()} words, audio skipped).`;
+      this.opts.onLog?.(`[DONE] ${item.fileName} -> ${txPaths.join(', ')}`);
+      return;
+    }
+
     if (keptIntervals.length === 0) {
       const maxProb = vad ? Math.max(0, ...vad.probabilities) : 0;
       item.status = 'warning';
@@ -2481,6 +2699,106 @@ export class BatchRunner {
     const effectiveCollision =
       item.edited && config.collisionPolicy === 'skip' ? 'overwrite' : config.collisionPolicy;
     const baseName = path.basename(item.fileName, path.extname(item.fileName));
+    const transcriptsOnly = Boolean(config.transcriptsOnly);
+    const transcriptTiming: TranscriptExportTiming =
+      config.transcriptTiming === 'original' ? 'original' : 'retimed';
+
+    if (transcriptsOnly) {
+      if (!effectiveTranscript || effectiveTranscript.words.length === 0) {
+        item.status = 'warning';
+        item.edited = false;
+        item.stage = 'Skipped · no transcript';
+        item.percent = 100;
+        item.log = 'Project has no transcript to export. Transcribe the file first.';
+        this.opts.onLog?.(`[WARN] ${item.fileName}: .ttrim project has no transcript.`);
+        return;
+      }
+
+      const txRes = resolveBatchTranscriptOutputPaths({
+        outputRootDir: config.outputDir,
+        sourceDir: path.dirname(item.filePath),
+        relativeDir: item.relativeDir,
+        baseName,
+        formats: config.exportTranscripts,
+        namingPattern: config.namingPattern,
+        preserveSubfolders: config.preserveSubfolders,
+        collisionPolicy: effectiveCollision,
+        existsSync: fs.existsSync,
+        joinPath: path.join,
+      });
+
+      if (txRes.skipped) {
+        item.status = 'skipped';
+        item.stage = 'Skipped (output exists)';
+        item.percent = 100;
+        item.outputs = txRes.existingPaths;
+        item.log = 'Skipped because transcript output already exists (collision policy: Skip).';
+        return;
+      }
+
+      const keptIntervals = computeEffectiveKeptIntervals(
+        totalDuration,
+        vad,
+        activeVadConfig,
+        manualOverrides,
+        effectiveTranscript.words
+      );
+      const fillerIntervals: TimeInterval[] = manualOverrides
+        .filter((o) => o.action === 'cut' && o.reason === 'filler')
+        .map((o) => ({ start: o.start, end: o.end }));
+
+      item.keptSegmentCount = keptIntervals.length;
+      item.fillersCutCount = fillerIntervals.length;
+      item.timelinePreview = {
+        duration: totalDuration,
+        keptIntervals,
+        fillerIntervals,
+      };
+
+      if (transcriptTiming === 'retimed' && keptIntervals.length === 0) {
+        item.status = 'warning';
+        item.edited = false;
+        item.stage = 'Skipped · 0s kept audio';
+        item.percent = 100;
+        item.trimmedDurationSec = 0;
+        item.log = 'Project has 0 kept segments after applying VAD config and manual overrides.';
+        return;
+      }
+
+      const crossfadeSec = transcriptTiming === 'original' ? 0 : Math.max(0, activeVadConfig.crossfadeMs) / 1000;
+      const exportIntervals =
+        transcriptTiming === 'original'
+          ? [{ start: 0, end: Math.max(totalDuration, effectiveTranscript.words[effectiveTranscript.words.length - 1]?.end ?? 0) }]
+          : keptIntervals;
+
+      item.stage = 'Writing transcripts...';
+      item.percent = 65;
+      this.emit();
+
+      const txPaths = await writeTranscriptOutputs(
+        txRes.basePath,
+        effectiveTranscript,
+        exportIntervals,
+        crossfadeSec,
+        config.exportTranscripts,
+        {
+          timing: transcriptTiming,
+          targetPaths: txRes.targetPaths,
+        }
+      );
+
+      item.outputs = [...txRes.existingPaths, ...txPaths];
+      item.trimmedDurationSec = computeTrimmedDuration(keptIntervals, Math.max(0, activeVadConfig.crossfadeMs) / 1000);
+      item.edited = false;
+      item.status = 'done';
+      item.stage = 'Transcripts exported';
+      item.percent = 100;
+      const timingNote = transcriptTiming === 'original' ? 'original uncut timing' : 're-timed to edits';
+      item.log = `Exported ${txPaths.length} transcript file${txPaths.length === 1 ? '' : 's'} from .ttrim (${timingNote}, audio skipped).`;
+      this.opts.onLog?.(`[DONE] ${item.fileName} -> ${txPaths.join(', ')}`);
+      return;
+    }
+
     const audioRes = resolveBatchOutputPath({
       outputRootDir: config.outputDir,
       sourceDir: path.dirname(item.filePath),
@@ -2582,6 +2900,162 @@ export class BatchRunner {
     item.log = `Exported from .ttrim (${manualOverrides.length} overrides, ${keptIntervals.length} clips, -${savedPct}%).`;
     this.opts.onLog?.(`[DONE] ${item.fileName} -> ${audioRes.targetPath} (-${savedPct}%)`);
   }
+
+  /**
+   * Export transcripts directly for the specified already-transcribed queue items
+   * without running FFmpeg audio rendering or mutating unrelated queue statuses.
+   */
+  async exportTranscriptsForItems(
+    itemIds: string[],
+    options: BatchTranscriptExportOptions
+  ): Promise<BatchTranscriptExportResult> {
+    if (getEnabledTranscriptFormats(options.exportTranscripts).length === 0) {
+      throw new Error('Select at least one transcript format (TXT, SRT, VTT, or JSON).');
+    }
+
+    const idSet = new Set(itemIds);
+    const targets = this.items.filter((i) => idSet.has(i.id));
+    let filesExported = 0;
+    let filesSkipped = 0;
+    let filesMissingTranscript = 0;
+    let filesEmptySpeech = 0;
+    const writtenPaths: string[] = [];
+
+    for (const item of targets) {
+      let state = this.workStates.get(item.id);
+      if (item.isProject && !state && fs.existsSync(item.filePath)) {
+        try {
+          const proj = await loadProjectFile(item.filePath);
+          state = {
+            sourceFilePath: proj.sourceFilePath,
+            vad: proj.vadAnalysis,
+            waveform: proj.waveform,
+            transcript: proj.transcript,
+            manualOverrides: proj.manualOverrides ?? [],
+            wordEdits: extractWordEdits(proj.transcript),
+            fillerWords: proj.fillerWords ?? null,
+            transcribeOptions: proj.transcribeOptions ?? null,
+            durationSec: proj.vadAnalysis?.totalDuration ?? proj.waveform?.duration ?? item.durationSec,
+            hasCustomVad: true,
+            customVadConfig: { ...proj.vadConfig },
+            projectPath: item.filePath,
+          };
+          this.workStates.set(item.id, state);
+        } catch {
+          // treat as untranscribed below
+        }
+      }
+
+      const effectiveTranscript = state
+        ? applyWordEdits(state.transcript, state.wordEdits)
+        : null;
+      if (!effectiveTranscript || effectiveTranscript.words.length === 0) {
+        filesMissingTranscript++;
+        continue;
+      }
+
+      const lastWordEnd =
+        effectiveTranscript.words[effectiveTranscript.words.length - 1]?.end ?? 0;
+      const totalDuration = Math.max(
+        state?.durationSec || item.durationSec || 0,
+        lastWordEnd
+      );
+      const activeVad =
+        state?.hasCustomVad && state.customVadConfig
+          ? state.customVadConfig
+          : options.batchVadConfig;
+      const manualOverrides = state?.manualOverrides ?? [];
+
+      const keptIntervals =
+        options.transcriptTiming === 'original'
+          ? [{ start: 0, end: totalDuration }]
+          : computeEffectiveKeptIntervals(
+              totalDuration,
+              state?.vad ?? null,
+              {
+                ...activeVad,
+                useTranscriptWordGaps: Boolean(
+                  activeVad.useTranscriptWordGaps && effectiveTranscript.words.length > 0
+                ),
+              },
+              manualOverrides,
+              effectiveTranscript.words
+            );
+
+      if (options.transcriptTiming === 'retimed' && keptIntervals.length === 0) {
+        filesEmptySpeech++;
+        continue;
+      }
+
+      const baseName = path.basename(item.fileName, path.extname(item.fileName));
+      const txRes = resolveBatchTranscriptOutputPaths({
+        outputRootDir: options.outputDir,
+        sourceDir: path.dirname(item.filePath),
+        relativeDir: item.relativeDir,
+        baseName,
+        formats: options.exportTranscripts,
+        namingPattern: options.namingPattern,
+        preserveSubfolders: options.preserveSubfolders,
+        collisionPolicy: options.collisionPolicy,
+        existsSync: fs.existsSync,
+        joinPath: path.join,
+      });
+
+      if (txRes.skipped) {
+        filesSkipped++;
+        continue;
+      }
+
+      const crossfadeSec =
+        options.transcriptTiming === 'original'
+          ? 0
+          : Math.max(0, activeVad.crossfadeMs) / 1000;
+
+      const txPaths = await writeTranscriptOutputs(
+        txRes.basePath,
+        effectiveTranscript,
+        keptIntervals,
+        crossfadeSec,
+        options.exportTranscripts,
+        {
+          timing: options.transcriptTiming,
+          targetPaths: txRes.targetPaths,
+        }
+      );
+
+      if (txPaths.length > 0) {
+        filesExported++;
+        writtenPaths.push(...txPaths);
+
+        const mergedOutputs = [...item.outputs];
+        const existingLower = new Set(mergedOutputs.map((p) => p.toLowerCase()));
+        for (const p of txPaths) {
+          if (!existingLower.has(p.toLowerCase())) {
+            mergedOutputs.push(p);
+            existingLower.add(p.toLowerCase());
+          }
+        }
+        item.outputs = mergedOutputs;
+
+        const timingNote =
+          options.transcriptTiming === 'original' ? 'original timing' : 're-timed';
+        item.log = `Exported ${txPaths.length} transcript file${txPaths.length === 1 ? '' : 's'} (${timingNote}): ${txPaths.map((p) => path.basename(p)).join(', ')}.`;
+      }
+    }
+
+    if (filesExported > 0) {
+      this.emit();
+    }
+
+    return {
+      filesExported,
+      filesSkipped,
+      filesMissingTranscript,
+      filesEmptySpeech,
+      writtenPaths,
+      snapshot: this.getSnapshot(),
+    };
+  }
 }
 
 export async function writeTranscriptOutputs(
@@ -2589,35 +3063,67 @@ export async function writeTranscriptOutputs(
   transcript: TranscriptData,
   keptIntervals: TimeInterval[],
   crossfadeSec: number,
-  formats: BatchJobConfig['exportTranscripts']
+  formats: BatchJobConfig['exportTranscripts'],
+  opts?: {
+    timing?: TranscriptExportTiming;
+    selectionRange?: TimeInterval;
+    targetPaths?: Partial<Record<TranscriptFormatKey, string>>;
+  }
 ): Promise<string[]> {
   const written: string[] = [];
-  const basePath = audioPath.replace(/\.[^.]+$/, '');
-  const retimed = computeRetimedWords(transcript.words, keptIntervals, crossfadeSec);
+  const timing: TranscriptExportTiming = opts?.timing === 'original' ? 'original' : 'retimed';
+  const basePath = audioPath.replace(/\.[^.\\/]+$/, '');
+  const retimed = computeTranscriptWordsForExport(
+    transcript.words,
+    keptIntervals,
+    crossfadeSec,
+    timing,
+    opts?.selectionRange
+  );
 
-  if (formats.txt) {
-    const p = `${basePath}.txt`;
-    await fs.promises.writeFile(p, generateRetimedTxt(retimed), 'utf8');
-    written.push(p);
+  const resolveTarget = (fmt: TranscriptFormatKey): string | null => {
+    if (opts?.targetPaths) {
+      return opts.targetPaths[fmt] ?? null;
+    }
+    return formats[fmt] ? `${basePath}.${fmt}` : null;
+  };
+
+  const writeFileEnsured = async (targetPath: string, content: string) => {
+    await fs.promises.mkdir(path.dirname(targetPath), { recursive: true });
+    await fs.promises.writeFile(targetPath, content, 'utf8');
+    written.push(targetPath);
+  };
+
+  const txtPath = resolveTarget('txt');
+  if (txtPath) {
+    await writeFileEnsured(txtPath, generateRetimedTxt(retimed));
   }
-  if (formats.srt) {
-    const p = `${basePath}.srt`;
-    await fs.promises.writeFile(p, generateRetimedSrt(retimed), 'utf8');
-    written.push(p);
+  const srtPath = resolveTarget('srt');
+  if (srtPath) {
+    await writeFileEnsured(srtPath, generateRetimedSrt(retimed));
   }
-  if (formats.vtt) {
-    const p = `${basePath}.vtt`;
-    await fs.promises.writeFile(p, generateRetimedVtt(retimed), 'utf8');
-    written.push(p);
+  const vttPath = resolveTarget('vtt');
+  if (vttPath) {
+    await writeFileEnsured(vttPath, generateRetimedVtt(retimed));
   }
-  if (formats.json) {
-    const p = `${basePath}.json`;
-    await fs.promises.writeFile(
-      p,
-      generateRetimedJson(transcript, retimed, keptIntervals, crossfadeSec),
-      'utf8'
+  const jsonPath = resolveTarget('json');
+  if (jsonPath) {
+    const jsonIntervals =
+      timing === 'original'
+        ? opts?.selectionRange
+          ? [opts.selectionRange]
+          : keptIntervals
+        : keptIntervals;
+    await writeFileEnsured(
+      jsonPath,
+      generateRetimedJson(
+        transcript,
+        retimed,
+        jsonIntervals,
+        timing === 'original' ? 0 : crossfadeSec,
+        timing
+      )
     );
-    written.push(p);
   }
 
   return written;

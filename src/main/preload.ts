@@ -3,6 +3,8 @@ import {
   AppSettings,
   BatchJobConfig,
   BatchRunnerSnapshot,
+  BatchTranscriptExportOptions,
+  BatchTranscriptExportResult,
   EditorSavePatch,
   EditorSessionPayload,
   ExportOptions,
@@ -19,6 +21,7 @@ import {
   TranscribeOptions,
   TranscribeProgress,
   TranscriptData,
+  TranscriptFormatKey,
   VadAnalysisData,
   VadConfig,
   VadPreset,
@@ -46,6 +49,10 @@ export interface BatchElectronApi {
   resetItems: (itemIds: string[]) => Promise<{ count: number; snapshot: BatchRunnerSnapshot }>;
   resetItemVad: (itemId: string, batchVadConfig: VadConfig) => Promise<BatchRunnerSnapshot>;
   resetItemsVad: (itemIds: string[], batchVadConfig: VadConfig) => Promise<BatchRunnerSnapshot>;
+  clearManualOverrides: (
+    itemIds: string[],
+    batchVadConfig: VadConfig
+  ) => Promise<{ filesUpdated: number; overridesCleared: number; snapshot: BatchRunnerSnapshot }>;
   applyCustomVad: (
     itemIds: string[],
     vadConfig: VadConfig,
@@ -69,11 +76,15 @@ export interface BatchElectronApi {
     config: BatchJobConfig,
     opts?: { itemIds?: string[] }
   ) => Promise<BatchRunnerSnapshot>;
+  exportBatchTranscripts: (
+    itemIds: string[],
+    options: BatchTranscriptExportOptions
+  ) => Promise<BatchTranscriptExportResult>;
   getAuditionUrl: (itemId: string) => Promise<{ url: string; durationSec: number }>;
   recomputeInherited: (batchVadConfig: VadConfig) => Promise<BatchRunnerSnapshot>;
   startBatch: (
     config: BatchJobConfig,
-    opts?: { rerunCompleted?: boolean; itemIds?: string[] }
+    opts?: { rerunCompleted?: boolean; itemIds?: string[]; persistConfig?: boolean }
   ) => Promise<BatchRunnerSnapshot>;
   transcribeAll: (
     config: BatchJobConfig,
@@ -133,7 +144,15 @@ export interface BatchElectronApi {
   cancelEditorTranscribe: () => Promise<void>;
   saveProjectDialog: (defaultName: string) => Promise<string | null>;
   saveProject: (filePath: string, data: ProjectFileData) => Promise<void>;
-  chooseExportPath: (defaultName: string, format: string) => Promise<string | null>;
+  chooseExportPath: (
+    defaultName: string,
+    format: string,
+    opts?: {
+      transcriptOnly?: boolean;
+      transcriptFormat?: TranscriptFormatKey;
+      multipleFormats?: boolean;
+    }
+  ) => Promise<string | null>;
   runSingleExport: (params: {
     inputPath: string;
     keptIntervals: TimeInterval[];
@@ -191,6 +210,8 @@ const api: BatchElectronApi = {
     ipcRenderer.invoke('batch:resetItemVad', { itemId, batchVadConfig }),
   resetItemsVad: (itemIds, batchVadConfig) =>
     ipcRenderer.invoke('batch:resetItemsVad', { itemIds, batchVadConfig }),
+  clearManualOverrides: (itemIds, batchVadConfig) =>
+    ipcRenderer.invoke('batch:clearManualOverrides', { itemIds, batchVadConfig }),
   applyCustomVad: (itemIds, vadConfig, presetName) =>
     ipcRenderer.invoke('batch:applyCustomVad', { itemIds, vadConfig, presetName }),
   applyFillerCuts: (itemIds, fillerWords, batchVadConfig) =>
@@ -200,6 +221,8 @@ const api: BatchElectronApi = {
   cutPhrase: (itemIds, phrase, batchVadConfig) =>
     ipcRenderer.invoke('batch:cutPhrase', { itemIds, phrase, batchVadConfig }),
   analyzeVad: (config, opts) => ipcRenderer.invoke('batch:analyzeVad', config, opts),
+  exportBatchTranscripts: (itemIds, options) =>
+    ipcRenderer.invoke('batch:exportTranscripts', { itemIds, options }),
   getAuditionUrl: (itemId) => ipcRenderer.invoke('queue:getAuditionUrl', itemId),
   recomputeInherited: (batchVadConfig) =>
     ipcRenderer.invoke('batch:recomputeInherited', batchVadConfig),
@@ -229,8 +252,8 @@ const api: BatchElectronApi = {
   cancelEditorTranscribe: () => ipcRenderer.invoke('editor:cancelTranscribe'),
   saveProjectDialog: (defaultName) => ipcRenderer.invoke('editor:saveProjectDialog', defaultName),
   saveProject: (filePath, data) => ipcRenderer.invoke('editor:saveProject', { filePath, data }),
-  chooseExportPath: (defaultName, format) =>
-    ipcRenderer.invoke('editor:chooseExportPath', { defaultName, format }),
+  chooseExportPath: (defaultName, format, opts) =>
+    ipcRenderer.invoke('editor:chooseExportPath', { defaultName, format, ...(opts ?? {}) }),
   runSingleExport: (params) => ipcRenderer.invoke('editor:runExport', params),
   cancelEditorExport: () => ipcRenderer.invoke('editor:cancelExport'),
   listSttModels: () => ipcRenderer.invoke('openrouter:listModels'),

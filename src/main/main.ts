@@ -6,6 +6,7 @@ import { Readable } from 'node:stream';
 import {
   BatchJobConfig,
   BatchProjectFileData,
+  BatchTranscriptExportOptions,
   EditorSavePatch,
   EditorSessionPayload,
   ExportOptions,
@@ -15,9 +16,11 @@ import {
   TimeInterval,
   TranscribeOptions,
   TranscriptData,
+  TranscriptFormatKey,
   VadAnalysisData,
   VadConfig,
 } from '../shared/types';
+import { computeTrimmedDuration, getEnabledTranscriptFormats } from '../shared/timelineEngine';
 import { BatchRunner, scanInputPathsWithStates, writeTranscriptOutputs } from './batchRunner';
 import { parseBatchCliArgs, runHeadlessBatchCli } from './cli';
 import { exportTrimmedAudio, ensurePlaybackFile, prunePlaybackCache } from './ffmpeg';
@@ -520,6 +523,16 @@ function registerIpcHandlers(): void {
   );
 
   ipcMain.handle(
+    'batch:clearManualOverrides',
+    (_evt, params: { itemIds: string[]; batchVadConfig: VadConfig }) => {
+      return getOrCreateRunner().clearManualOverridesInItems(
+        params.itemIds,
+        params.batchVadConfig
+      );
+    }
+  );
+
+  ipcMain.handle(
     'batch:applyCustomVad',
     (_evt, params: { itemIds: string[]; vadConfig: VadConfig; presetName?: string }) => {
       return getOrCreateRunner().applyCustomVadToItems(
@@ -567,6 +580,17 @@ function registerIpcHandlers(): void {
     }
   );
 
+  ipcMain.handle(
+    'batch:exportTranscripts',
+    async (
+      _evt,
+      params: { itemIds: string[]; options: BatchTranscriptExportOptions }
+    ) => {
+      const runner = getOrCreateRunner();
+      return runner.exportTranscriptsForItems(params.itemIds, params.options);
+    }
+  );
+
   const DIRECT_PLAYABLE_EXTS = new Set([
     '.wav',
     '.mp3',
@@ -601,12 +625,14 @@ function registerIpcHandlers(): void {
     async (
       _evt,
       config: BatchJobConfig,
-      opts?: { rerunCompleted?: boolean; itemIds?: string[] }
+      opts?: { rerunCompleted?: boolean; itemIds?: string[]; persistConfig?: boolean }
     ) => {
-      savePersistedSettings({
-        lastModel: config.transcribeOptions.model,
-        lastBatchConfig: config,
-      });
+      if (opts?.persistConfig !== false) {
+        savePersistedSettings({
+          lastModel: config.transcribeOptions.model,
+          lastBatchConfig: config,
+        });
+      }
       const runner = getOrCreateRunner();
       return runner.start(config, opts);
     }
@@ -891,7 +917,37 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle(
     'editor:chooseExportPath',
-    async (_evt, params: { defaultName: string; format: string }) => {
+    async (
+      _evt,
+      params: {
+        defaultName: string;
+        format: string;
+        transcriptOnly?: boolean;
+        transcriptFormat?: TranscriptFormatKey;
+        multipleFormats?: boolean;
+      }
+    ) => {
+      if (params.transcriptOnly) {
+        const txExt = (params.transcriptFormat || 'txt').toLowerCase();
+        const txLabelMap: Record<string, string> = {
+          txt: 'Plain Text Transcript',
+          srt: 'SubRip Subtitles',
+          vtt: 'WebVTT Subtitles',
+          json: 'Word-Timed JSON Transcript',
+        };
+        const filterName = params.multipleFormats
+          ? `Transcript Base Filename (.${txExt} + selected formats)`
+          : `${txLabelMap[txExt] ?? txExt.toUpperCase()} (.${txExt})`;
+        const res = await dialog.showSaveDialog(mainWindow!, {
+          title: params.multipleFormats
+            ? 'Export Transcripts (Choose Base Filename)'
+            : 'Export Transcript',
+          defaultPath: `${params.defaultName}.${txExt}`,
+          filters: [{ name: filterName, extensions: [txExt] }],
+        });
+        return res.canceled ? null : res.filePath ?? null;
+      }
+
       const ext = params.format.toLowerCase();
       const res = await dialog.showSaveDialog(mainWindow!, {
         title: 'Export Trimmed Audio',
@@ -913,6 +969,56 @@ function registerIpcHandlers(): void {
         transcript: TranscriptData | null;
       }
     ): Promise<ExportResult> => {
+      if (params.options.transcriptOnly) {
+        if (!params.transcript || params.transcript.words.length === 0) {
+          throw new Error('No transcript available to export. Transcribe the file first.');
+        }
+        const enabledFormats = getEnabledTranscriptFormats(params.options.exportTranscripts);
+        if (enabledFormats.length === 0) {
+          throw new Error('Select at least one transcript format (TXT, SRT, VTT, or JSON).');
+        }
+
+        const timing = params.options.transcriptTiming === 'original' ? 'original' : 'retimed';
+        const crossfadeSec =
+          timing === 'original' ? 0 : Math.max(0, params.options.crossfadeMs) / 1000;
+        const lastWordEnd =
+          params.transcript.words[params.transcript.words.length - 1]?.end ?? 0;
+        const intervals =
+          timing === 'original'
+            ? params.options.selectionRange
+              ? [params.options.selectionRange]
+              : [{ start: 0, end: Math.max(lastWordEnd, params.keptIntervals[params.keptIntervals.length - 1]?.end ?? 0) }]
+            : params.keptIntervals;
+
+        evt.sender.send('editor:exportProgress', {
+          percent: 35,
+          message: 'Writing transcript files...',
+        });
+
+        const transcriptPaths = await writeTranscriptOutputs(
+          params.options.outputPath,
+          params.transcript,
+          intervals,
+          crossfadeSec,
+          params.options.exportTranscripts,
+          {
+            timing,
+            selectionRange: params.options.selectionRange,
+          }
+        );
+
+        evt.sender.send('editor:exportProgress', {
+          percent: 100,
+          message: 'Transcript export complete.',
+        });
+
+        return {
+          audioPath: null,
+          transcriptPaths,
+          trimmedDuration: computeTrimmedDuration(intervals, crossfadeSec),
+        };
+      }
+
       activeEditorExportAbort?.abort();
       const controller = new AbortController();
       activeEditorExportAbort = controller;

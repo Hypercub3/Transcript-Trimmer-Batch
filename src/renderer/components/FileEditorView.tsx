@@ -39,19 +39,39 @@ import {
 import { splitFileName, validateRenamedFileName } from '@shared/fileRename';
 import {
   buildWordCutOverrides,
+  clipIntervalsToRange,
   computeEffectiveKeptIntervals,
   computeTrimmedDuration,
+  computeWordSelectionSpan,
   editorStatesEqual,
+  findFillerWordIndices,
   findNextKeptTime,
   formatClockTime,
+  formatWordsForClipboard,
+  getEnabledTranscriptFormats,
+  getIntervalCutRatio,
+  getWordsInTimeRange,
   hasCustomEditorEdits,
+  invertIntervals,
   stringArraysEqual,
 } from '@shared/timelineEngine';
+import {
+  buildFillerPhraseCandidate,
+  clearManualOverridesInRange,
+  computeUpdatedRangeSelection,
+  countManualOverridesInRange,
+  findIntervalAtTime,
+  findMatchingWordOccurrences,
+  getSelectableWordIds,
+  isTimeInsideRange,
+  resolveWordContextSelection,
+} from '@shared/editorContext';
 import { WaveformCanvas, WaveformCanvasHandle } from './WaveformCanvas';
 import { VadControlsPanel } from './VadControlsPanel';
 import { TranscriptWorkspace, TranscriptWorkspaceHandle } from './TranscriptWorkspace';
 import { ExportModal } from './ExportModal';
 import { ConfirmDialogState, ConfirmModal } from './ConfirmModal';
+import { EditorContextMenu, EditorContextMenuTarget } from './EditorContextMenu';
 
 interface EditSnapshot {
   vadConfig: VadConfig;
@@ -196,7 +216,18 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
   const [transcribing, setTranscribing] = useState(false);
   const [transcribeProgress, setTranscribeProgress] = useState<TranscribeProgress | null>(null);
   const [confirmDialog, setConfirmDialog] = useState<ConfirmDialogState | null>(null);
+  const [contextMenu, setContextMenu] = useState<{
+    x: number;
+    y: number;
+    target: EditorContextMenuTarget;
+  } | null>(null);
   const [showExportModal, setShowExportModal] = useState(false);
+  const [exportForceTranscriptOnly, setExportForceTranscriptOnly] = useState(false);
+  const [exportSelectionTarget, setExportSelectionTarget] = useState<{
+    keptIntervals: TimeInterval[];
+    range: TimeInterval;
+    label: string;
+  } | null>(null);
   const [exporting, setExporting] = useState(false);
   const [exportProgress, setExportProgress] = useState<ExportProgress | null>(null);
   const [exportResult, setExportResult] = useState<ExportResult | null>(null);
@@ -252,7 +283,10 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
     setRedoStack([]);
     setSelectedWordIds(new Set());
     setRangeSelection(null);
+    setContextMenu(null);
     setConfirmDialog(null);
+    setExportForceTranscriptOnly(false);
+    setExportSelectionTarget(null);
     setExportResult(null);
     setExportError(null);
     setExportProgress(null);
@@ -777,6 +811,23 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
     setManualOverrides([]);
   }, [pushUndoSnapshot]);
 
+  const handleClearManualOverridesInSpan = useCallback(
+    (span: TimeInterval) => {
+      const { nextOverrides, affectedCount } = clearManualOverridesInRange(
+        manualOverrides,
+        span,
+        () => makeId('ov')
+      );
+      if (affectedCount === 0) return;
+      pushUndoSnapshot();
+      setManualOverrides(nextOverrides);
+      showToast(
+        `Cleared ${affectedCount} manual override${affectedCount === 1 ? '' : 's'} in selected text.`
+      );
+    },
+    [manualOverrides, pushUndoSnapshot, showToast]
+  );
+
   // Transcription via OpenRouter inside the editor
   const executeTranscribe = useCallback(async () => {
     const isRetranscribe = Boolean(transcript && transcript.words.length > 0);
@@ -960,43 +1011,190 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
     showToast,
   ]);
 
-  // Single-file export directly from editor
+  // Copy selection (transcript words or waveform range)
+  const buildCopyPayloadForWords = useCallback((words: WordToken[]) => {
+    const text = formatWordsForClipboard(words);
+    if (!text) return null;
+    return {
+      text,
+      toastMessage: `Copied ${words.length} word${words.length === 1 ? '' : 's'} to clipboard.`,
+    };
+  }, []);
+
+  const buildCopyPayloadForRange = useCallback(
+    (start: number, end: number) => {
+      const range: TimeInterval = { start: Math.min(start, end), end: Math.max(start, end) };
+      if (range.end - range.start <= 0.02) return null;
+      const rangeLabel = `${formatClockTime(range.start)}–${formatClockTime(range.end)}`;
+      if (effectiveTranscript && effectiveTranscript.words.length > 0) {
+        const rangeWords = getWordsInTimeRange(effectiveTranscript.words, range);
+        const text = formatWordsForClipboard(rangeWords, {
+          keptIntervals,
+          respectCuts: true,
+        });
+        if (text) {
+          return {
+            text,
+            toastMessage: `Copied transcript from ${rangeLabel} (${rangeWords.length} word${rangeWords.length === 1 ? '' : 's'}).`,
+          };
+        }
+      }
+      return {
+        text: rangeLabel,
+        toastMessage: `Copied time range ${rangeLabel} (no transcript words in range).`,
+      };
+    },
+    [effectiveTranscript, keptIntervals]
+  );
+
+  const handleCopyWords = useCallback(
+    async (words: WordToken[]) => {
+      const payload = buildCopyPayloadForWords(words);
+      if (!payload) return;
+      try {
+        await navigator.clipboard.writeText(payload.text);
+        showToast(payload.toastMessage);
+      } catch {
+        showToast('Failed to copy selection to clipboard.', true);
+      }
+    },
+    [buildCopyPayloadForWords, showToast]
+  );
+
+  const handleCopyRange = useCallback(
+    async (start: number, end: number) => {
+      const payload = buildCopyPayloadForRange(start, end);
+      if (!payload) return;
+      try {
+        await navigator.clipboard.writeText(payload.text);
+        showToast(payload.toastMessage);
+      } catch {
+        showToast('Failed to copy selection to clipboard.', true);
+      }
+    },
+    [buildCopyPayloadForRange, showToast]
+  );
+
+  const handleOpenExportSelection = useCallback(
+    (range: TimeInterval, wordCount?: number) => {
+      const normalizedRange: TimeInterval = {
+        start: Math.min(range.start, range.end),
+        end: Math.max(range.start, range.end),
+      };
+      const clipped = clipIntervalsToRange(keptIntervals, normalizedRange);
+      const hasTranscriptInRange = Boolean(
+        effectiveTranscript &&
+          getWordsInTimeRange(effectiveTranscript.words, normalizedRange).length > 0
+      );
+      if (clipped.length === 0 && !hasTranscriptInRange) {
+        showToast('No kept audio in the current selection (restore it with R first).', true);
+        return;
+      }
+      const spanText = `${formatClockTime(normalizedRange.start)} – ${formatClockTime(normalizedRange.end)}`;
+      const label =
+        wordCount && wordCount > 0
+          ? `${spanText} (${wordCount} word${wordCount === 1 ? '' : 's'})`
+          : spanText;
+      setExportForceTranscriptOnly(false);
+      setExportSelectionTarget({ keptIntervals: clipped, range: normalizedRange, label });
+      setExportResult(null);
+      setExportError(null);
+      setShowExportModal(true);
+    },
+    [effectiveTranscript, keptIntervals, showToast]
+  );
+
+  const handleExportWords = useCallback(
+    (words: WordToken[]) => {
+      const span = computeWordSelectionSpan(words, new Set(words.map((w) => w.id)));
+      if (!span) return;
+      handleOpenExportSelection(span, words.length);
+    },
+    [handleOpenExportSelection]
+  );
+
+  const handleExportRange = useCallback(
+    (start: number, end: number) => {
+      handleOpenExportSelection({ start, end });
+    },
+    [handleOpenExportSelection]
+  );
+
+  // Single-file export directly from editor (full file or active selection)
   const handleStartExport = useCallback(
     async (opts: Omit<ExportOptions, 'outputPath'>) => {
-      const baseName = `${session.media.fileName.replace(/\.[^.]+$/, '')}_trimmed`;
-      const outPath = await window.batchApi.chooseExportPath(baseName, opts.format);
+      const targetKeptIntervals = exportSelectionTarget
+        ? exportSelectionTarget.keptIntervals
+        : keptIntervals;
+      const isTranscriptOnly = Boolean(opts.transcriptOnly);
+      const enabledTxFormats = getEnabledTranscriptFormats(opts.exportTranscripts);
+      const suffix = exportSelectionTarget
+        ? '_selection'
+        : isTranscriptOnly && opts.transcriptTiming === 'original'
+          ? ''
+          : '_trimmed';
+      const baseName = `${session.media.fileName.replace(/\.[^.]+$/, '')}${suffix}`;
+      const outPath = await window.batchApi.chooseExportPath(
+        baseName,
+        opts.format,
+        isTranscriptOnly
+          ? {
+              transcriptOnly: true,
+              transcriptFormat: enabledTxFormats[0] ?? 'txt',
+              multipleFormats: enabledTxFormats.length > 1,
+            }
+          : undefined
+      );
       if (!outPath) return;
 
       setExporting(true);
       setExportError(null);
       setExportResult(null);
-      setExportProgress({ percent: 1, message: 'Starting FFmpeg export...' });
+      setExportProgress({
+        percent: 1,
+        message: isTranscriptOnly ? 'Writing transcript files...' : 'Starting FFmpeg export...',
+      });
 
       try {
         const res = await window.batchApi.runSingleExport({
           inputPath: session.sourceFilePath,
-          keptIntervals,
-          options: { ...opts, outputPath: outPath },
+          keptIntervals: targetKeptIntervals,
+          options: {
+            ...opts,
+            outputPath: outPath,
+            selectionRange: exportSelectionTarget?.range,
+          },
           transcript: effectiveTranscript,
         });
         if (autoCloseOnCompleteRef.current) {
           setShowExportModal(false);
-          const exportedFileName = res.audioPath.split(/[\\/]/).pop() || res.audioPath;
-          const transcriptNote =
-            res.transcriptPaths.length > 0
-              ? ` + ${res.transcriptPaths.length} transcript${res.transcriptPaths.length === 1 ? '' : 's'}`
-              : '';
+          setExportSelectionTarget(null);
+          const revealPath = res.audioPath ?? res.transcriptPaths[0] ?? null;
+          const toastMessage = res.audioPath
+            ? (() => {
+                const exportedFileName = res.audioPath.split(/[\\/]/).pop() || res.audioPath;
+                const transcriptNote =
+                  res.transcriptPaths.length > 0
+                    ? ` + ${res.transcriptPaths.length} transcript${res.transcriptPaths.length === 1 ? '' : 's'}`
+                    : '';
+                return `Exported ${exportedFileName} (${formatClockTime(res.trimmedDuration)})${transcriptNote}.`;
+              })()
+            : res.transcriptPaths.length === 1
+              ? `Exported ${res.transcriptPaths[0].split(/[\\/]/).pop() || res.transcriptPaths[0]}.`
+              : `Exported ${res.transcriptPaths.length} transcripts (${res.transcriptPaths.map((p) => p.split(/[\\/]/).pop()).join(', ')}).`;
           showToast(
-            `Exported ${exportedFileName} (${formatClockTime(res.trimmedDuration)})${transcriptNote}.`,
+            toastMessage,
             false,
-            {
-              label: 'Show in Explorer',
-              onClick: () => {
-                window.batchApi.showInFolder(res.audioPath).then((openRes) => {
-                  if (!openRes.opened && openRes.error) showToast(openRes.error, true);
-                });
-              },
-            }
+            revealPath
+              ? {
+                  label: 'Show in Explorer',
+                  onClick: () => {
+                    window.batchApi.showInFolder(revealPath).then((openRes) => {
+                      if (!openRes.opened && openRes.error) showToast(openRes.error, true);
+                    });
+                  },
+                }
+              : undefined
           );
         } else {
           setExportResult(res);
@@ -1014,7 +1212,14 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
         setExportProgress(null);
       }
     },
-    [session.media.fileName, session.sourceFilePath, keptIntervals, effectiveTranscript, showToast]
+    [
+      exportSelectionTarget,
+      session.media.fileName,
+      session.sourceFilePath,
+      keptIntervals,
+      effectiveTranscript,
+      showToast,
+    ]
   );
 
   const handleCancelExport = useCallback(() => {
@@ -1120,6 +1325,336 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
     [duration]
   );
 
+  const handlePlayFrom = useCallback(
+    (timeSec: number) => {
+      const audio = audioRef.current;
+      const clamped = Math.max(0, Math.min(duration, timeSec));
+      if (previewEdited && findIntervalAtTime(clamped, keptIntervals) === null) {
+        setPreviewEdited(false);
+      }
+      if (audio) {
+        audio.currentTime = clamped;
+        audio.play().catch((err) => showToast(`Playback failed: ${err.message}`, true));
+      }
+      setCurrentTime(clamped);
+      setIsPlaying(true);
+    },
+    [duration, keptIntervals, previewEdited, showToast]
+  );
+
+  const handleCopyFullTranscript = useCallback(async () => {
+    if (!effectiveTranscript || effectiveTranscript.words.length === 0) return;
+    const text = formatWordsForClipboard(effectiveTranscript.words, {
+      keptIntervals,
+      respectCuts: true,
+    });
+    if (!text) {
+      showToast('No transcript text available to copy.', true);
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(text);
+      const wordCount = effectiveTranscript.words.filter(
+        (w) => getIntervalCutRatio(w.start, w.end, keptIntervals) < 0.5
+      ).length;
+      showToast(
+        `Copied edited transcript (${wordCount > 0 ? wordCount : effectiveTranscript.words.length} words) to clipboard.`
+      );
+    } catch {
+      showToast('Failed to copy transcript to clipboard.', true);
+    }
+  }, [effectiveTranscript, keptIntervals, showToast]);
+
+  const handleCopyOriginalTranscript = useCallback(async () => {
+    if (!effectiveTranscript || effectiveTranscript.words.length === 0) return;
+    const text = formatWordsForClipboard(effectiveTranscript.words);
+    if (!text) {
+      showToast('No transcript text available to copy.', true);
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(text);
+      showToast(
+        `Copied original uncut transcript (${effectiveTranscript.words.length} words) to clipboard.`
+      );
+    } catch {
+      showToast('Failed to copy transcript to clipboard.', true);
+    }
+  }, [effectiveTranscript, showToast]);
+
+  const activeFillerWords = useMemo(() => {
+    const words = effectiveTranscript?.words ?? [];
+    if (words.length === 0 || fillerWords.length === 0) return [];
+    const matched = findFillerWordIndices(words, fillerWords);
+    const out: WordToken[] = [];
+    for (let i = 0; i < words.length; i++) {
+      if (
+        matched.has(i) &&
+        getIntervalCutRatio(words[i].start, words[i].end, keptIntervals) < 0.5
+      ) {
+        out.push(words[i]);
+      }
+    }
+    return out;
+  }, [effectiveTranscript, fillerWords, keptIntervals]);
+
+  const handleCutAllFillers = useCallback(() => {
+    if (activeFillerWords.length === 0) return;
+    handleCutWords(activeFillerWords, 'filler');
+    showToast(
+      `Cut ${activeFillerWords.length} filler word${activeFillerWords.length === 1 ? '' : 's'}.`
+    );
+  }, [activeFillerWords, handleCutWords, showToast]);
+
+  const handleAddFillerPhraseAndCut = useCallback(
+    (phrase: string) => {
+      const clean = phrase.trim().toLowerCase();
+      if (!clean) return;
+      setFillerWords((prev) => (prev.includes(clean) ? prev : [...prev, clean]));
+      const words = effectiveTranscript?.words ?? [];
+      const matched = findFillerWordIndices(words, [clean]);
+      const uncutMatches: WordToken[] = [];
+      for (let i = 0; i < words.length; i++) {
+        if (
+          matched.has(i) &&
+          getIntervalCutRatio(words[i].start, words[i].end, keptIntervals) < 0.5
+        ) {
+          uncutMatches.push(words[i]);
+        }
+      }
+      if (uncutMatches.length > 0) {
+        handleCutWords(uncutMatches, 'filler');
+        showToast(
+          `Added "${clean}" to filler words and cut ${uncutMatches.length} occurrence${uncutMatches.length === 1 ? '' : 's'}.`
+        );
+      } else {
+        showToast(`Added "${clean}" to filler words.`);
+      }
+    },
+    [effectiveTranscript, keptIntervals, handleCutWords, showToast]
+  );
+
+  const handleRevertWordTypos = useCallback(
+    (wordIds: string[]) => {
+      const toRevert = wordIds.filter((id) => wordEdits[id] !== undefined);
+      if (toRevert.length === 0) return;
+      pushUndoSnapshot();
+      setWordEdits((prev) => {
+        const next = { ...prev };
+        for (const id of toRevert) delete next[id];
+        return next;
+      });
+      showToast(
+        toRevert.length === 1
+          ? 'Reverted word spelling to original.'
+          : `Reverted ${toRevert.length} spelling edits.`
+      );
+    },
+    [wordEdits, pushUndoSnapshot, showToast]
+  );
+
+  const handleSetRangeBound = useCallback(
+    (bound: 'start' | 'end', timeSec: number) => {
+      const next = computeUpdatedRangeSelection(rangeSelection, bound, timeSec, duration);
+      if (!next) return;
+      setRangeSelection(next);
+      setSelectedWordIds(new Set());
+      showToast(
+        `Range set to ${formatClockTime(next.start)} – ${formatClockTime(next.end)}.`
+      );
+    },
+    [rangeSelection, duration, showToast]
+  );
+
+  const handleSelectAllWords = useCallback(() => {
+    if (!effectiveTranscript || effectiveTranscript.words.length === 0) return;
+    const ids = getSelectableWordIds(
+      effectiveTranscript.words,
+      keptIntervals,
+      viewMode,
+      showDeletedWords
+    );
+    if (ids.size === 0) return;
+    setSelectedWordIds(ids);
+    setRangeSelection(null);
+    showToast(`Selected all ${ids.size} word${ids.size === 1 ? '' : 's'}.`);
+  }, [effectiveTranscript, keptIntervals, viewMode, showDeletedWords, showToast]);
+
+  const handleSelectEntireTimeline = useCallback(() => {
+    if (duration <= 0.02) return;
+    setRangeSelection({ start: 0, end: duration });
+    setSelectedWordIds(new Set());
+    showToast(`Selected entire timeline (00:00.0 – ${formatClockTime(duration)}).`);
+  }, [duration, showToast]);
+
+  const handleCopySelected = useCallback(() => {
+    if (selectedWordIds.size > 0 && effectiveTranscript) {
+      const wordsToCopy = effectiveTranscript.words.filter((w) => selectedWordIds.has(w.id));
+      void handleCopyWords(wordsToCopy);
+      return;
+    }
+    if (rangeSelection && rangeSelection.end - rangeSelection.start > 0.02) {
+      void handleCopyRange(rangeSelection.start, rangeSelection.end);
+    }
+  }, [selectedWordIds, effectiveTranscript, handleCopyWords, rangeSelection, handleCopyRange]);
+
+  const selectedTextSpan = useMemo(
+    () =>
+      effectiveTranscript
+        ? computeWordSelectionSpan(effectiveTranscript.words, selectedWordIds)
+        : null,
+    [effectiveTranscript, selectedWordIds]
+  );
+
+  const selectedTextOverrideCount = useMemo(
+    () => countManualOverridesInRange(manualOverrides, selectedTextSpan),
+    [manualOverrides, selectedTextSpan]
+  );
+
+  const canOpenContextMenu =
+    !isSettingsOpen && !isShortcutsOpen && !showExportModal && !confirmDialog && !isRenaming;
+
+  const handleWordContextMenu = useCallback(
+    (payload: { x: number; y: number; word: WordToken }) => {
+      if (!canOpenContextMenu || !effectiveTranscript) return;
+      const { nextSelectedIds } = resolveWordContextSelection(payload.word.id, selectedWordIds);
+      setSelectedWordIds(nextSelectedIds);
+      const targetWords = effectiveTranscript.words.filter((w) => nextSelectedIds.has(w.id));
+      if (targetWords.length === 0) return;
+
+      let hasKeptWord = false;
+      let hasCutWord = false;
+      let spanStart = Number.POSITIVE_INFINITY;
+      let spanEnd = Number.NEGATIVE_INFINITY;
+      for (const w of targetWords) {
+        if (w.start < spanStart) spanStart = w.start;
+        if (w.end > spanEnd) spanEnd = w.end;
+        const isCut = getIntervalCutRatio(w.start, w.end, keptIntervals) >= 0.5;
+        if (isCut) hasCutWord = true;
+        else hasKeptWord = true;
+      }
+
+      const selectionSpan: TimeInterval = { start: spanStart, end: spanEnd };
+      const overlappingOverrideCount = countManualOverridesInRange(
+        manualOverrides,
+        selectionSpan
+      );
+
+      const occurrences =
+        targetWords.length === 1
+          ? findMatchingWordOccurrences(effectiveTranscript.words, targetWords[0], keptIntervals)
+          : { all: [], uncut: [], normalizedLabel: '' };
+      const editedWords = targetWords.filter((w) => wordEdits[w.id] !== undefined);
+      const fillerPhraseCandidate = buildFillerPhraseCandidate(targetWords, fillerWords);
+
+      setContextMenu({
+        x: payload.x,
+        y: payload.y,
+        target: {
+          kind: 'transcript-word',
+          words: targetWords,
+          selectionSpan,
+          overlappingOverrideCount,
+          hasKeptWord,
+          hasCutWord,
+          editedWords,
+          matchingUncutWords: occurrences.uncut,
+          matchingLabel: occurrences.normalizedLabel,
+          fillerPhraseCandidate,
+        },
+      });
+    },
+    [
+      canOpenContextMenu,
+      effectiveTranscript,
+      fillerWords,
+      keptIntervals,
+      manualOverrides,
+      selectedWordIds,
+      wordEdits,
+    ]
+  );
+
+  const handleGapContextMenu = useCallback(
+    (payload: {
+      x: number;
+      y: number;
+      start: number;
+      end: number;
+      duration: number;
+      isCut: boolean;
+    }) => {
+      if (!canOpenContextMenu) return;
+      setContextMenu({
+        x: payload.x,
+        y: payload.y,
+        target: {
+          kind: 'transcript-gap',
+          start: payload.start,
+          end: payload.end,
+          duration: payload.duration,
+          isCut: payload.isCut,
+        },
+      });
+    },
+    [canOpenContextMenu]
+  );
+
+  const handleWaveformContextMenu = useCallback(
+    (payload: { x: number; y: number; timeSec: number }) => {
+      if (!canOpenContextMenu) return;
+      const cutSegments = invertIntervals(keptIntervals, duration);
+      setContextMenu({
+        x: payload.x,
+        y: payload.y,
+        target: {
+          kind: 'waveform',
+          timeSec: payload.timeSec,
+          duration,
+          insideRangeSelection: isTimeInsideRange(payload.timeSec, rangeSelection),
+          keptSegment: findIntervalAtTime(payload.timeSec, keptIntervals),
+          cutSegment: findIntervalAtTime(payload.timeSec, cutSegments),
+        },
+      });
+    },
+    [canOpenContextMenu, duration, keptIntervals, rangeSelection]
+  );
+
+  const handleTranscriptAreaContextMenu = useCallback(
+    (payload: { x: number; y: number }) => {
+      if (!canOpenContextMenu) return;
+      setContextMenu({
+        x: payload.x,
+        y: payload.y,
+        target: { kind: 'transcript-area' },
+      });
+    },
+    [canOpenContextMenu]
+  );
+
+  const handleEditorShellContextMenu = useCallback(
+    (e: React.MouseEvent<HTMLDivElement>) => {
+      if (!canOpenContextMenu) return;
+      const el = e.target as HTMLElement | null;
+      if (
+        el &&
+        (el.tagName === 'INPUT' ||
+          el.tagName === 'TEXTAREA' ||
+          el.tagName === 'SELECT' ||
+          el.isContentEditable)
+      ) {
+        return;
+      }
+      e.preventDefault();
+      setContextMenu({
+        x: e.clientX,
+        y: e.clientY,
+        target: { kind: 'general' },
+      });
+    },
+    [canOpenContextMenu]
+  );
+
   const handleSkip = useCallback(
     (deltaSec: number) => {
       const baseTime = audioRef.current ? audioRef.current.currentTime : currentTime;
@@ -1179,6 +1714,8 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
           handleSaveProject();
           break;
         case 'export':
+          setExportForceTranscriptOnly(false);
+          setExportSelectionTarget(null);
           setExportResult(null);
           setExportError(null);
           setShowExportModal(true);
@@ -1231,6 +1768,62 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
     handleShowInFolder,
   ]);
 
+  // Intercept Ctrl+C / Edit->Copy for active transcript word or waveform range selection
+  useEffect(() => {
+    const isTextEntryElement = (el: HTMLElement | null): boolean => {
+      if (!el) return false;
+      if (el.isContentEditable) return true;
+      if (el.tagName === 'TEXTAREA' || el.tagName === 'SELECT') return true;
+      if (el.tagName === 'INPUT') {
+        const t = ((el as HTMLInputElement).type || 'text').toLowerCase();
+        return t !== 'checkbox' && t !== 'radio' && t !== 'button' && t !== 'submit' && t !== 'range';
+      }
+      return false;
+    };
+
+    const onCopy = (e: ClipboardEvent) => {
+      if (isSettingsOpen || isShortcutsOpen || showExportModal || confirmDialog || isRenaming) {
+        return;
+      }
+      const activeEl = document.activeElement as HTMLElement | null;
+      if (isTextEntryElement(activeEl)) return;
+      const nativeSel = window.getSelection()?.toString().trim();
+      if (nativeSel) return;
+
+      let payload: { text: string; toastMessage: string } | null = null;
+      if (selectedWordIds.size > 0 && effectiveTranscript) {
+        const wordsToCopy = effectiveTranscript.words.filter((w) => selectedWordIds.has(w.id));
+        payload = buildCopyPayloadForWords(wordsToCopy);
+      } else if (rangeSelection && rangeSelection.end - rangeSelection.start > 0.02) {
+        payload = buildCopyPayloadForRange(rangeSelection.start, rangeSelection.end);
+      }
+
+      if (!payload) return;
+      e.preventDefault();
+      if (e.clipboardData) {
+        e.clipboardData.setData('text/plain', payload.text);
+      } else {
+        void navigator.clipboard.writeText(payload.text).catch(() => {});
+      }
+      showToast(payload.toastMessage);
+    };
+
+    window.addEventListener('copy', onCopy);
+    return () => window.removeEventListener('copy', onCopy);
+  }, [
+    isSettingsOpen,
+    isShortcutsOpen,
+    showExportModal,
+    confirmDialog,
+    isRenaming,
+    selectedWordIds,
+    effectiveTranscript,
+    rangeSelection,
+    buildCopyPayloadForWords,
+    buildCopyPayloadForRange,
+    showToast,
+  ]);
+
   // Complete keyboard shortcuts parity with single-file Transcript Trimmer
   useEffect(() => {
     const isTextEntryElement = (el: HTMLElement | null): boolean => {
@@ -1251,7 +1844,7 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
       const target = e.target as HTMLElement | null;
       const hasCtrlOrMeta = e.ctrlKey || e.metaKey;
 
-      if (isSettingsOpen || isShortcutsOpen || confirmDialog) return;
+      if (isSettingsOpen || isShortcutsOpen || confirmDialog || contextMenu) return;
 
       if (e.key === 'Escape') {
         if (isRenaming) {
@@ -1265,6 +1858,7 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
           if (!exporting) {
             e.preventDefault();
             setShowExportModal(false);
+            setExportSelectionTarget(null);
           }
           return;
         }
@@ -1300,6 +1894,15 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
           return;
         }
         if (!inTextEntry) {
+          if (lower === 'a' && !e.shiftKey) {
+            e.preventDefault();
+            if (effectiveTranscript && effectiveTranscript.words.length > 0) {
+              handleSelectAllWords();
+            } else {
+              handleSelectEntireTimeline();
+            }
+            return;
+          }
           if (lower === 'z' && e.shiftKey) {
             e.preventDefault();
             handleRedo();
@@ -1316,6 +1919,19 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
             return;
           }
         }
+      }
+
+      if (hasCtrlOrMeta && e.altKey && !e.shiftKey && !inTextEntry && e.key.toLowerCase() === 'e') {
+        e.preventDefault();
+        if (selectedWordIds.size > 0 && effectiveTranscript) {
+          const wordsToExport = effectiveTranscript.words.filter((w) => selectedWordIds.has(w.id));
+          handleExportWords(wordsToExport);
+        } else if (rangeSelection && rangeSelection.end - rangeSelection.start > 0.02) {
+          handleExportRange(rangeSelection.start, rangeSelection.end);
+        } else {
+          showToast('Select transcript words or Shift+Drag a waveform range to export a selection.');
+        }
+        return;
       }
 
       if (inTextEntry) return;
@@ -1528,6 +2144,7 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
     isRenaming,
     renamingBusy,
     confirmDialog,
+    contextMenu,
     showExportModal,
     exporting,
     showFillerDrawer,
@@ -1536,13 +2153,18 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
     handleTogglePlay,
     handleCutWords,
     handleKeepWords,
+    handleExportWords,
+    handleExportRange,
     handleApplyRangeOverride,
+    showToast,
     handleSkip,
     handleSeek,
     handleVolumeChange,
     handleStepPlaybackRate,
     handleUndo,
     handleRedo,
+    handleSelectAllWords,
+    handleSelectEntireTimeline,
     onOpenShortcuts,
     queueIndex,
     queueTotal,
@@ -1554,7 +2176,7 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
     duration > 0 ? Math.max(0, Math.round(((duration - trimmedDuration) / duration) * 100)) : 0;
 
   return (
-    <div className="app-shell">
+    <div className="app-shell" onContextMenu={handleEditorShellContextMenu}>
       <audio
         ref={audioRef}
         src={session.media.playbackUrl}
@@ -1676,6 +2298,8 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
           <button
             className="btn btn-primary"
             onClick={() => {
+              setExportForceTranscriptOnly(false);
+              setExportSelectionTarget(null);
               setExportResult(null);
               setExportError(null);
               setShowExportModal(true);
@@ -1733,6 +2357,9 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
           onRangeSelectionChange={setRangeSelection}
           onEdgeAdjust={handleEdgeAdjust}
           onApplyRangeOverride={handleApplyRangeOverride}
+          onCopyRange={handleCopyRange}
+          onExportRange={handleExportRange}
+          onWaveformContextMenu={handleWaveformContextMenu}
         />
 
         <div className="editor-split">
@@ -1788,6 +2415,8 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
             onSeek={handleSeek}
             onCutWords={handleCutWords}
             onKeepWords={handleKeepWords}
+            onCopyWords={handleCopyWords}
+            onExportWords={handleExportWords}
             onToggleGap={handleToggleGap}
             onEditWordText={handleEditWordText}
             onFillerWordsChange={(next) => {
@@ -1795,6 +2424,9 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
             }}
             onUndo={handleUndo}
             onRedo={handleRedo}
+            onWordContextMenu={handleWordContextMenu}
+            onGapContextMenu={handleGapContextMenu}
+            onTranscriptAreaContextMenu={handleTranscriptAreaContextMenu}
           />
         </div>
       </main>
@@ -1802,15 +2434,26 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
       {showExportModal && (
         <ExportModal
           fileName={session.media.fileName}
+          selectionLabel={exportSelectionTarget?.label}
           initialPreferences={singleExportPrefs}
           defaultCrossfadeMs={vadConfig.crossfadeMs}
           hasTranscript={Boolean(effectiveTranscript && effectiveTranscript.words.length > 0)}
-          keptIntervals={keptIntervals}
+          forceTranscriptOnly={exportForceTranscriptOnly}
+          originalDuration={
+            exportSelectionTarget
+              ? exportSelectionTarget.range.end - exportSelectionTarget.range.start
+              : duration
+          }
+          keptIntervals={exportSelectionTarget ? exportSelectionTarget.keptIntervals : keptIntervals}
           exporting={exporting}
           progress={exportProgress}
           result={exportResult}
           error={exportError}
-          onClose={() => setShowExportModal(false)}
+          onClose={() => {
+            setShowExportModal(false);
+            setExportForceTranscriptOnly(false);
+            setExportSelectionTarget(null);
+          }}
           onPreferencesChange={onSaveSingleExportPrefs}
           onStartExport={handleStartExport}
           onCancelExport={handleCancelExport}
@@ -1819,6 +2462,88 @@ export const FileEditorView: React.FC<FileEditorViewProps> = ({
               if (!res.opened && res.error) showToast(res.error, true);
             });
           }}
+        />
+      )}
+      {contextMenu && (
+        <EditorContextMenu
+          x={contextMenu.x}
+          y={contextMenu.y}
+          fileName={editableFileName}
+          target={contextMenu.target}
+          isPlaying={isPlaying}
+          previewEdited={previewEdited}
+          showVadCurve={showVadCurve}
+          viewMode={viewMode}
+          showDeletedWords={showDeletedWords}
+          showFillerDrawer={showFillerDrawer}
+          hasTranscript={Boolean(effectiveTranscript && effectiveTranscript.words.length > 0)}
+          activeFillerCount={activeFillerWords.length}
+          transcribing={transcribing}
+          hasApiKey={settings.hasApiKey}
+          canUndo={undoStack.length > 0}
+          canRedo={redoStack.length > 0}
+          selectedWordCount={selectedWordIds.size}
+          selectedTextSpan={selectedTextSpan}
+          selectedTextOverrideCount={selectedTextOverrideCount}
+          rangeSelection={rangeSelection}
+          onClose={() => setContextMenu(null)}
+          onTogglePlay={handleTogglePlay}
+          onPlayFrom={handlePlayFrom}
+          onSeek={handleSeek}
+          onTogglePreviewEdited={() => setPreviewEdited((v) => !v)}
+          onToggleVadCurve={() => setShowVadCurve((v) => !v)}
+          onZoomIn={() => waveformRef.current?.zoomIn()}
+          onZoomOut={() => waveformRef.current?.zoomOut()}
+          onResetZoom={() => waveformRef.current?.resetZoom()}
+          onZoomToRange={(start, end) => waveformRef.current?.zoomToRange(start, end)}
+          onSetRangeBound={handleSetRangeBound}
+          onSelectAllWords={handleSelectAllWords}
+          onSelectEntireTimeline={handleSelectEntireTimeline}
+          onCutWords={handleCutWords}
+          onKeepWords={handleKeepWords}
+          onEditWordTypo={() => {
+            const singleWordId =
+              contextMenu.target.kind === 'transcript-word' &&
+              contextMenu.target.words.length === 1
+                ? contextMenu.target.words[0].id
+                : undefined;
+            transcriptRef.current?.editSelectedWord(singleWordId);
+          }}
+          onRevertWordTypos={handleRevertWordTypos}
+          onAddFillerPhraseAndCut={handleAddFillerPhraseAndCut}
+          onCutAllFillers={handleCutAllFillers}
+          onCopyWords={handleCopyWords}
+          onCopySelected={handleCopySelected}
+          onCopyFullTranscript={() => void handleCopyFullTranscript()}
+          onCopyOriginalTranscript={() => void handleCopyOriginalTranscript()}
+          onExportWords={handleExportWords}
+          onClearWordSelection={() => setSelectedWordIds(new Set())}
+          onToggleGap={handleToggleGap}
+          onApplyRangeOverride={handleApplyRangeOverride}
+          onCopyRange={handleCopyRange}
+          onExportRange={handleExportRange}
+          onClearRangeSelection={() => setRangeSelection(null)}
+          onClearManualOverridesInSpan={handleClearManualOverridesInSpan}
+          onViewModeChange={setViewMode}
+          onToggleShowDeletedWords={() => setShowDeletedWords((v) => !v)}
+          onToggleFillerDrawer={() => setShowFillerDrawer((v) => !v)}
+          onFocusSearch={() => {
+            searchInputRef.current?.focus();
+            searchInputRef.current?.select();
+          }}
+          onUndo={handleUndo}
+          onRedo={handleRedo}
+          onSaveProject={handleSaveProject}
+          onExportFile={(transcriptOnly = false) => {
+            setExportForceTranscriptOnly(transcriptOnly);
+            setExportSelectionTarget(null);
+            setExportResult(null);
+            setExportError(null);
+            setShowExportModal(true);
+          }}
+          onTranscribe={handleStartTranscribe}
+          onRenameFile={startRenaming}
+          onShowInFolder={handleShowInFolder}
         />
       )}
       {confirmDialog && (

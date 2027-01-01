@@ -408,4 +408,70 @@ describe('BatchRunner per-file VAD override & edit state', () => {
     expect(editorStatesEqual(base, withWordEdit)).toBe(false);
     expect(hasCustomEditorEdits(withWordEdit)).toBe(true);
   });
+
+  it('clears manual overrides across selected queue items while restoring baseline or queueing done items', () => {
+    const runner = new BatchRunner({ getApiKey: () => null });
+    const vad = makeMockVad();
+    const unexportedItem: BatchFileItem = {
+      ...makeMockItem('q1', 'queued'),
+      outputs: [],
+      stage: 'VAD analyzed · ready',
+    };
+    const doneItem = makeMockItem('d1', 'done');
+    runner.setItems([unexportedItem, doneItem]);
+
+    // Seed unexported item with only manual overrides (no Custom VAD, no word edits)
+    runner.saveEditorState({
+      itemId: 'q1',
+      vad,
+      waveform: null,
+      transcript: null,
+      manualOverrides: [
+        { id: 'c1', start: 0.6, end: 0.9, action: 'cut', reason: 'filler' },
+        { id: 'c2', start: 2.3, end: 2.6, action: 'cut', reason: 'waveform' },
+      ],
+      wordEdits: {},
+      fillerWords: [],
+      hasCustomVad: false,
+      customVadConfig: null,
+      effectiveVadConfig: { ...DEFAULT_VAD_CONFIG },
+      projectPath: null,
+      markEdited: true,
+    });
+
+    // Seed already-exported item with 1 override, then pretend it was exported (done)
+    runner.saveEditorState({
+      itemId: 'd1',
+      vad,
+      waveform: null,
+      transcript: null,
+      manualOverrides: [{ id: 'c3', start: 2.3, end: 2.7, action: 'cut', reason: 'word' }],
+      wordEdits: {},
+      fillerWords: [],
+      hasCustomVad: false,
+      customVadConfig: null,
+      effectiveVadConfig: { ...DEFAULT_VAD_CONFIG },
+      projectPath: null,
+      markEdited: false,
+    });
+
+    expect(runner.getSnapshot().items.find((i) => i.id === 'q1')!.edited).toBe(true);
+
+    const res = runner.clearManualOverridesInItems(['q1', 'd1'], DEFAULT_VAD_CONFIG);
+    expect(res.filesUpdated).toBe(2);
+    expect(res.overridesCleared).toBe(3);
+
+    const q1 = res.snapshot.items.find((i) => i.id === 'q1')!;
+    const d1 = res.snapshot.items.find((i) => i.id === 'd1')!;
+
+    expect(q1.manualOverrideCount).toBe(0);
+    expect(q1.fillersCutCount).toBe(0);
+    expect(q1.edited).toBe(false);
+    expect(q1.status).toBe('queued');
+
+    expect(d1.manualOverrideCount).toBe(0);
+    expect(d1.edited).toBe(true);
+    expect(d1.status).toBe('queued');
+    expect(d1.stage).toContain('overrides cleared');
+  });
 });

@@ -124,4 +124,41 @@ describe('parseBatchCliArgs', () => {
     const preview = buildCliCommandPreview(parsed.config, 'C:\\Audio');
     expect(preview).toContain('--trim-before-transcribe');
   });
+
+  it('parses --transcripts-only, --no-audio, and --transcript-timing and reflects them in CLI preview', () => {
+    const parsed = parseBatchCliArgs([
+      '--batch',
+      '--input',
+      'C:\\Audio',
+      '--transcribe',
+      '--transcripts-only',
+      '--transcript-timing',
+      'original',
+      '--transcripts',
+      'txt,vtt',
+    ]);
+    expect(parsed.config.transcriptsOnly).toBe(true);
+    expect(parsed.config.transcriptTiming).toBe('original');
+    expect(parsed.config.exportTranscripts).toEqual({
+      txt: true,
+      srt: false,
+      vtt: true,
+      json: false,
+    });
+
+    const preview = buildCliCommandPreview(parsed.config, 'C:\\Audio');
+    expect(preview).toContain('--transcripts-only');
+    expect(preview).toContain('--transcript-timing original');
+    expect(preview).toContain('--transcripts txt,vtt');
+    expect(preview).not.toContain('--format');
+    expect(preview).not.toContain('--bitrate');
+
+    const aliasParsed = parseBatchCliArgs(['--batch', '--input', 'C:\\Audio', '--no-audio']);
+    expect(aliasParsed.config.transcriptsOnly).toBe(true);
+    expect(aliasParsed.config.transcriptTiming).toBe('retimed');
+
+    expect(() =>
+      parseBatchCliArgs(['--batch', '--input', 'C:\\Audio', '--transcript-timing', 'bogus'])
+    ).toThrow(/transcript-timing/i);
+  });
 });

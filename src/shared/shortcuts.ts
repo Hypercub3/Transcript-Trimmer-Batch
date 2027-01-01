@@ -204,6 +204,24 @@ export const KEYBOARD_SHORTCUTS: ShortcutDefinition[] = [
     keywords: ['restore', 'keep', 'uncut', 'recover', 'words', 'range', 'waveform'],
   },
   {
+    id: 'select-all-editor',
+    category: 'Transcript & Editing',
+    keys: ['Ctrl', 'A'],
+    title: 'Select all words or entire timeline (Editor)',
+    description:
+      'Select all visible transcript words (or the entire waveform timeline when no transcript is present).',
+    keywords: ['select', 'all', 'words', 'timeline', 'transcript', 'range', 'editor'],
+  },
+  {
+    id: 'copy-selection',
+    category: 'Transcript & Editing',
+    keys: ['Ctrl', 'C'],
+    title: 'Copy selected words or waveform range',
+    description:
+      'Copy the selected transcript words (or transcript text / time range for a Shift-dragged waveform range) to the clipboard.',
+    keywords: ['copy', 'clipboard', 'selection', 'words', 'range', 'transcript', 'text'],
+  },
+  {
     id: 'edit-word-typo',
     category: 'Transcript & Editing',
     keys: ['F2'],
@@ -466,8 +484,18 @@ export const KEYBOARD_SHORTCUTS: ShortcutDefinition[] = [
     category: 'Files & Workflow',
     keys: ['Ctrl', 'E'],
     title: 'Export Active File (Editor)',
-    description: 'Open the Export dialog to render trimmed audio and re-timed TXT, SRT, VTT, or JSON files.',
-    keywords: ['export', 'render', 'mp3', 'wav', 'srt', 'vtt', 'subtitles', 'output'],
+    description:
+      'Open the Export dialog to render trimmed audio + transcripts or export transcripts only (TXT, SRT, VTT, JSON).',
+    keywords: ['export', 'render', 'mp3', 'wav', 'srt', 'vtt', 'txt', 'json', 'transcript', 'subtitles', 'output'],
+  },
+  {
+    id: 'export-selection',
+    category: 'Files & Workflow',
+    keys: ['Ctrl', 'Alt', 'E'],
+    title: 'Export Selection (Editor)',
+    description:
+      'Open the Export dialog for the selected transcript words or waveform range, respecting current VAD and manual cuts.',
+    keywords: ['export', 'selection', 'clip', 'range', 'words', 'excerpt', 'segment', 'audio', 'transcript'],
   },
   {
     id: 'settings',

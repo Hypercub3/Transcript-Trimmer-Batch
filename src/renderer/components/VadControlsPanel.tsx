@@ -218,6 +218,7 @@ export const VadControlsPanel: React.FC<VadControlsPanelProps> = ({
                 onChange={(e) => setPresetName(e.target.value)}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter') handleConfirmSavePreset();
+                  if (e.key === 'Escape') setSavingPreset(false);
                 }}
                 autoFocus
               />

@@ -2,10 +2,13 @@ import {
   BatchCollisionPolicy,
   BatchJobConfig,
   DEFAULT_FILLER_WORDS,
+  ExportTranscriptFormats,
   InlineTimelineItem,
   ManualOverride,
   TimeInterval,
   TranscriptData,
+  TranscriptExportTiming,
+  TranscriptFormatKey,
   VadAnalysisData,
   VadConfig,
   VadPreset,
@@ -762,6 +765,17 @@ export interface RetimedCue {
   words: RetimedWord[];
 }
 
+export function getEnabledTranscriptFormats(
+  formats: ExportTranscriptFormats
+): TranscriptFormatKey[] {
+  const out: TranscriptFormatKey[] = [];
+  if (formats.txt) out.push('txt');
+  if (formats.srt) out.push('srt');
+  if (formats.vtt) out.push('vtt');
+  if (formats.json) out.push('json');
+  return out;
+}
+
 export function computeRetimedWords(
   words: WordToken[],
   keptIntervals: TimeInterval[],
@@ -788,6 +802,43 @@ export function computeRetimedWords(
     });
   }
   return out;
+}
+
+/**
+ * Prepare transcript words for export under either:
+ * - `'retimed'` (default): excludes cut words and maps timestamps onto the trimmed timeline.
+ * - `'original'`: keeps all words (optionally filtered to `selectionRange`) with typo fixes
+ *   applied and original source timestamps preserved.
+ */
+export function computeTranscriptWordsForExport(
+  words: WordToken[],
+  keptIntervals: TimeInterval[],
+  crossfadeSec = 0,
+  timing: TranscriptExportTiming = 'retimed',
+  selectionRange?: TimeInterval
+): RetimedWord[] {
+  if (timing === 'original') {
+    const sourceWords = selectionRange ? getWordsInTimeRange(words, selectionRange) : words;
+    const out: RetimedWord[] = [];
+    for (const w of sourceWords) {
+      const text = (w.editedText ?? w.text).trim();
+      if (!text) continue;
+      const start = Math.max(0, w.start);
+      const end = Math.max(start + 0.02, w.end);
+      out.push({
+        id: w.id,
+        text,
+        start: Number(start.toFixed(3)),
+        end: Number(end.toFixed(3)),
+        originalStart: w.start,
+        originalEnd: w.end,
+        speaker: w.speaker,
+      });
+    }
+    return out;
+  }
+
+  return computeRetimedWords(words, keptIntervals, crossfadeSec);
 }
 
 export function buildRetimedCues(
@@ -933,12 +984,14 @@ export function generateRetimedJson(
   transcript: TranscriptData | null,
   retimedWords: RetimedWord[],
   keptIntervals: TimeInterval[],
-  crossfadeSec: number
+  crossfadeSec: number,
+  timing: TranscriptExportTiming = 'retimed'
 ): string {
   const payload = {
     model: transcript?.model ?? null,
     language: transcript?.language ?? null,
     diarized: transcript?.diarized ?? false,
+    ...(timing === 'original' ? { timing: 'original' as const } : {}),
     trimmedDuration: Number(computeTrimmedDuration(keptIntervals, crossfadeSec).toFixed(3)),
     keptIntervals,
     text: retimedWords.map((w) => w.text).join(' '),
@@ -1006,6 +1059,113 @@ export function resolveBatchOutputPath(params: {
 
   return {
     targetPath: params.joinPath(targetDir, `${renderedBase}_${Date.now()}${ext}`),
+    skipped: false,
+  };
+}
+
+/**
+ * Resolve target output file paths for transcript-only batch exports across one or more
+ * enabled transcript extensions (.txt, .srt, .vtt, .json) while keeping multi-format
+ * filenames aligned under skip, overwrite, and auto-suffix collision policies.
+ */
+export function resolveBatchTranscriptOutputPaths(params: {
+  outputRootDir: string;
+  sourceDir: string;
+  relativeDir: string;
+  baseName: string;
+  formats: ExportTranscriptFormats;
+  namingPattern: string;
+  preserveSubfolders: boolean;
+  collisionPolicy: BatchCollisionPolicy;
+  existsSync: (p: string) => boolean;
+  joinPath: (...parts: string[]) => string;
+}): {
+  basePath: string;
+  targetPaths: Partial<Record<TranscriptFormatKey, string>>;
+  existingPaths: string[];
+  skipped: boolean;
+} {
+  const enabled = getEnabledTranscriptFormats(params.formats);
+  const root = params.outputRootDir.trim() || params.sourceDir;
+  const targetDir =
+    params.preserveSubfolders && params.relativeDir
+      ? params.joinPath(root, params.relativeDir)
+      : root;
+
+  const placeholderFile = formatBatchOutputFileName(params.baseName, params.namingPattern, '.txt');
+  const renderedBase = placeholderFile.slice(0, placeholderFile.length - 4);
+  const initialBasePath = params.joinPath(targetDir, renderedBase);
+
+  if (enabled.length === 0) {
+    return { basePath: initialBasePath, targetPaths: {}, existingPaths: [], skipped: false };
+  }
+
+  const buildPathsForBase = (base: string): Partial<Record<TranscriptFormatKey, string>> => {
+    const out: Partial<Record<TranscriptFormatKey, string>> = {};
+    for (const fmt of enabled) {
+      out[fmt] = `${base}.${fmt}`;
+    }
+    return out;
+  };
+
+  if (params.collisionPolicy === 'overwrite') {
+    return {
+      basePath: initialBasePath,
+      targetPaths: buildPathsForBase(initialBasePath),
+      existingPaths: [],
+      skipped: false,
+    };
+  }
+
+  if (params.collisionPolicy === 'skip') {
+    const targetPaths: Partial<Record<TranscriptFormatKey, string>> = {};
+    const existingPaths: string[] = [];
+    for (const fmt of enabled) {
+      const candidate = `${initialBasePath}.${fmt}`;
+      if (params.existsSync(candidate)) {
+        existingPaths.push(candidate);
+      } else {
+        targetPaths[fmt] = candidate;
+      }
+    }
+    const skipped = Object.keys(targetPaths).length === 0;
+    return {
+      basePath: initialBasePath,
+      targetPaths,
+      existingPaths,
+      skipped,
+    };
+  }
+
+  // Auto-suffix (_1, _2, ...): find the first base where none of the enabled formats collide
+  const initialCollides = enabled.some((fmt) => params.existsSync(`${initialBasePath}.${fmt}`));
+  if (!initialCollides) {
+    return {
+      basePath: initialBasePath,
+      targetPaths: buildPathsForBase(initialBasePath),
+      existingPaths: [],
+      skipped: false,
+    };
+  }
+
+  for (let i = 1; i < 10000; i++) {
+    const candidateBase = params.joinPath(targetDir, `${renderedBase}_${i}`);
+    const collides = enabled.some((fmt) => params.existsSync(`${candidateBase}.${fmt}`));
+    if (!collides) {
+      return {
+        basePath: candidateBase,
+        targetPaths: buildPathsForBase(candidateBase),
+        existingPaths: [],
+        skipped: false,
+      };
+    }
+  }
+
+  const fallbackBase = params.joinPath(targetDir, `${renderedBase}_${Date.now()}`);
+  return {
+    basePath: fallbackBase,
+    targetPaths: buildPathsForBase(fallbackBase),
+    existingPaths: [],
     skipped: false,
   };
 }
@@ -1080,19 +1240,27 @@ export function buildCliCommandPreview(
   }
 
   if (config.workflowMode !== 'prep-ttrim') {
-    const fmtParts = [`--format ${config.audioFormat}`];
-    if (config.audioFormat === 'mp3' || config.audioFormat === 'm4a' || config.audioFormat === 'ogg') {
-      fmtParts.push(`--bitrate ${config.bitrateKbps}`);
+    if (config.transcriptsOnly) {
+      lines.push(`  --transcripts-only`);
+      if (config.transcriptTiming === 'original') {
+        lines.push(`  --transcript-timing original`);
+      }
+    } else {
+      const fmtParts = [`--format ${config.audioFormat}`];
+      if (config.audioFormat === 'mp3' || config.audioFormat === 'm4a' || config.audioFormat === 'ogg') {
+        fmtParts.push(`--bitrate ${config.bitrateKbps}`);
+      }
+      if (config.normalizeLoudness) {
+        fmtParts.push(`--lufs ${config.targetLufs}`);
+      }
+      lines.push(`  ${fmtParts.join(' ')}`);
     }
-    if (config.normalizeLoudness) {
-      fmtParts.push(`--lufs ${config.targetLufs}`);
-    }
-    lines.push(`  ${fmtParts.join(' ')}`);
 
-    const tx = Object.entries(config.exportTranscripts)
-      .filter(([, enabled]) => enabled)
-      .map(([k]) => k);
-    if (tx.length > 0 && (config.transcribeEnabled || config.workflowMode === 'export-ttrim')) {
+    const tx = getEnabledTranscriptFormats(config.exportTranscripts);
+    if (
+      tx.length > 0 &&
+      (config.transcriptsOnly || config.transcribeEnabled || config.workflowMode === 'export-ttrim')
+    ) {
       lines.push(`  --transcripts ${tx.join(',')}`);
     }
     if (config.alsoSaveTtrim) {
@@ -1106,4 +1274,138 @@ export function buildCliCommandPreview(
 
   lines.push(`  --workers ${config.maxWorkers} --retries ${config.maxRetries}`);
   return lines.join(' `\n');
+}
+
+/**
+ * Intersects a sorted list of kept intervals with a target [start, end] selection range,
+ * respecting all existing VAD and manual cuts inside that range.
+ */
+export function clipIntervalsToRange(
+  intervals: readonly TimeInterval[],
+  range: TimeInterval,
+  minLenSec = 0.005
+): TimeInterval[] {
+  const rStart = Math.min(range.start, range.end);
+  const rEnd = Math.max(range.start, range.end);
+  if (rEnd - rStart < minLenSec || intervals.length === 0) return [];
+
+  const clipped: TimeInterval[] = [];
+  for (const iv of intervals) {
+    if (iv.end <= rStart) continue;
+    if (iv.start >= rEnd) break;
+    const s = Math.max(iv.start, rStart);
+    const e = Math.min(iv.end, rEnd);
+    if (e - s >= minLenSec) {
+      clipped.push({ start: s, end: e });
+    }
+  }
+  return clipped;
+}
+
+/**
+ * Computes the bounding time span [minStart, maxEnd] covering all selected transcript words.
+ */
+export function computeWordSelectionSpan(
+  words: readonly WordToken[],
+  selectedWordIds: ReadonlySet<string>
+): TimeInterval | null {
+  if (selectedWordIds.size === 0 || words.length === 0) return null;
+  let start = Number.POSITIVE_INFINITY;
+  let end = Number.NEGATIVE_INFINITY;
+  let found = false;
+
+  for (const w of words) {
+    if (!selectedWordIds.has(w.id)) continue;
+    found = true;
+    if (w.start < start) start = w.start;
+    if (w.end > end) end = w.end;
+  }
+
+  if (!found || end <= start) return null;
+  return { start, end };
+}
+
+/**
+ * Returns transcript words that overlap at least 50% with the given time range.
+ */
+export function getWordsInTimeRange(
+  words: readonly WordToken[],
+  range: TimeInterval
+): WordToken[] {
+  const rStart = Math.min(range.start, range.end);
+  const rEnd = Math.max(range.start, range.end);
+  if (rEnd <= rStart || words.length === 0) return [];
+
+  const out: WordToken[] = [];
+  for (const w of words) {
+    const dur = w.end - w.start;
+    if (dur <= EPSILON) {
+      if (w.start >= rStart && w.start <= rEnd) {
+        out.push(w);
+      }
+      continue;
+    }
+    const overlap = Math.max(0, Math.min(w.end, rEnd) - Math.max(w.start, rStart));
+    if (overlap >= dur * 0.5) {
+      out.push(w);
+    }
+  }
+  return out;
+}
+
+/**
+ * Formats transcript words into clean clipboard text (respecting editedText,
+ * paragraph breaks on long pauses, and speaker labels when multiple speakers appear).
+ * When `respectCuts` is true, excludes cut words unless every word in the selection is cut.
+ */
+export function formatWordsForClipboard(
+  words: readonly WordToken[],
+  options?: { keptIntervals?: TimeInterval[]; respectCuts?: boolean }
+): string {
+  if (words.length === 0) return '';
+
+  let targetWords: readonly WordToken[] = words;
+  if (options?.respectCuts && options.keptIntervals) {
+    const kept = words.filter(
+      (w) => getIntervalCutRatio(w.start, w.end, options.keptIntervals!) < 0.5
+    );
+    if (kept.length > 0) {
+      targetWords = kept;
+    }
+  }
+
+  const speakers = new Set<string>();
+  for (const w of targetWords) {
+    if (w.speaker) speakers.add(w.speaker);
+  }
+  const includeSpeakerLabels = speakers.size > 1;
+
+  const paragraphs: string[] = [];
+  let currentSpeaker = targetWords[0].speaker;
+  let currentTokens: string[] = [];
+
+  for (let i = 0; i < targetWords.length; i++) {
+    const w = targetWords[i];
+    const token = (w.editedText ?? w.text).trim();
+    if (!token) continue;
+
+    const prev = i > 0 ? targetWords[i - 1] : null;
+    const speakerChanged = includeSpeakerLabels && w.speaker !== currentSpeaker;
+    const longPause = prev ? w.start - prev.end > 2.0 : false;
+
+    if (currentTokens.length > 0 && (speakerChanged || longPause)) {
+      const prefix = includeSpeakerLabels && currentSpeaker ? `${currentSpeaker}: ` : '';
+      paragraphs.push(`${prefix}${currentTokens.join(' ')}`);
+      currentTokens = [];
+      currentSpeaker = w.speaker;
+    }
+    currentTokens.push(token);
+  }
+
+  if (currentTokens.length > 0) {
+    const prefix = includeSpeakerLabels && currentSpeaker ? `${currentSpeaker}: ` : '';
+    paragraphs.push(`${prefix}${currentTokens.join(' ')}`);
+  }
+
+  return paragraphs.join('\n\n');
 }

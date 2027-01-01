@@ -5,6 +5,7 @@ import {
   BatchWorkflowMode,
   BUILTIN_VAD_PRESETS,
   DEFAULT_BATCH_CONFIG,
+  TranscriptExportTiming,
   VadPreset,
 } from '../shared/types';
 import { BatchRunner, scanInputPaths } from './batchRunner';
@@ -48,6 +49,8 @@ Options:
   --format <fmt>              mp3 | wav | m4a | flac | ogg (default: mp3)
   --bitrate <kbps>            Lossy audio bitrate (default: 192)
   --lufs <target>             Enable EBU R128 loudness normalization (e.g. -16, -14, -19)
+  --transcripts-only          Skip audio export and write selected transcript files only (--no-audio)
+  --transcript-timing <mode>  retimed | original (default: retimed; applies to transcript-only exports)
   --transcripts <list>        Comma-separated: txt,srt,vtt,json
   --save-ttrim                Also save a companion .ttrim project per file
   --pattern <tpl>             Output naming pattern for audio export (default: {name}_trimmed)
@@ -281,6 +284,21 @@ export function parseBatchCliArgs(
         i++;
         break;
       }
+      case '--transcripts-only':
+      case '--no-audio':
+        config.transcriptsOnly = true;
+        break;
+      case '--transcript-timing': {
+        const timing = readVal(i, arg).toLowerCase() as TranscriptExportTiming;
+        if (timing !== 'retimed' && timing !== 'original') {
+          throw new Error(
+            `Invalid --transcript-timing "${timing}". Use retimed or original.`
+          );
+        }
+        config.transcriptTiming = timing;
+        i++;
+        break;
+      }
       case '--transcripts': {
         const list = readVal(i, arg)
           .toLowerCase()
@@ -370,7 +388,7 @@ export async function runHeadlessBatchCli(
   }
 
   console.log(
-    `[Batch] Discovered ${items.length} file(s). Mode=${parsed.config.workflowMode}, Workers=${parsed.config.maxWorkers}, Transcribe=${parsed.config.transcribeEnabled ? parsed.config.transcribeOptions.model : 'off'}`
+    `[Batch] Discovered ${items.length} file(s). Mode=${parsed.config.workflowMode}${parsed.config.transcriptsOnly ? ` (transcripts-only, ${parsed.config.transcriptTiming})` : ''}, Workers=${parsed.config.maxWorkers}, Transcribe=${parsed.config.transcribeEnabled ? parsed.config.transcribeOptions.model : 'off'}`
   );
 
   const runner = new BatchRunner({

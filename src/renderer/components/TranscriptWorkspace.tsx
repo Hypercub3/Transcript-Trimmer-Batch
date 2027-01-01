@@ -3,6 +3,8 @@ import {
   AlertTriangle,
   Check,
   Columns2,
+  Copy,
+  Download,
   FileText,
   Highlighter,
   KeyRound,
@@ -36,7 +38,7 @@ import {
 } from '@shared/timelineEngine';
 
 export interface TranscriptWorkspaceHandle {
-  editSelectedWord: () => boolean;
+  editSelectedWord: (wordId?: string) => boolean;
 }
 
 interface TranscriptWorkspaceProps {
@@ -73,11 +75,23 @@ interface TranscriptWorkspaceProps {
   onSeek: (timeSec: number) => void;
   onCutWords: (words: WordToken[], reason?: 'word' | 'search' | 'filler') => void;
   onKeepWords: (words: WordToken[]) => void;
+  onCopyWords: (words: WordToken[]) => void;
+  onExportWords: (words: WordToken[]) => void;
   onToggleGap: (start: number, end: number, currentlyCut: boolean) => void;
   onEditWordText: (wordId: string, newText: string) => void;
   onFillerWordsChange: (list: string[]) => void;
   onUndo: () => void;
   onRedo: () => void;
+  onWordContextMenu?: (payload: { x: number; y: number; word: WordToken }) => void;
+  onGapContextMenu?: (payload: {
+    x: number;
+    y: number;
+    start: number;
+    end: number;
+    duration: number;
+    isCut: boolean;
+  }) => void;
+  onTranscriptAreaContextMenu?: (payload: { x: number; y: number }) => void;
 }
 
 export const TranscriptWorkspace = forwardRef<TranscriptWorkspaceHandle, TranscriptWorkspaceProps>(({
@@ -114,11 +128,16 @@ export const TranscriptWorkspace = forwardRef<TranscriptWorkspaceHandle, Transcr
   onSeek,
   onCutWords,
   onKeepWords,
+  onCopyWords,
+  onExportWords,
   onToggleGap,
   onEditWordText,
   onFillerWordsChange,
   onUndo,
   onRedo,
+  onWordContextMenu,
+  onGapContextMenu,
+  onTranscriptAreaContextMenu,
 }, ref) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [highlightFillers, setHighlightFillers] = useState(true);
@@ -160,9 +179,13 @@ export const TranscriptWorkspace = forwardRef<TranscriptWorkspaceHandle, Transcr
   useImperativeHandle(
     ref,
     () => ({
-      editSelectedWord: () => {
-        if (selectedWordIds.size === 0 || words.length === 0) return false;
-        const target = words.find((w) => selectedWordIds.has(w.id));
+      editSelectedWord: (wordId?: string) => {
+        if (words.length === 0) return false;
+        const target = wordId
+          ? words.find((w) => w.id === wordId)
+          : selectedWordIds.size > 0
+            ? words.find((w) => selectedWordIds.has(w.id))
+            : undefined;
         if (!target) return false;
         setEditingWordId(target.id);
         setEditingText(target.editedText ?? target.text);
@@ -308,6 +331,7 @@ export const TranscriptWorkspace = forwardRef<TranscriptWorkspaceHandle, Transcr
   };
 
   const handleWordMouseDown = (e: React.MouseEvent, word: WordToken) => {
+    if (e.button !== 0) return;
     if (editingWordId === word.id) return;
     if (e.detail >= 2) return; // let double-click trigger inline typo edit
 
@@ -396,6 +420,7 @@ export const TranscriptWorkspace = forwardRef<TranscriptWorkspaceHandle, Transcr
             : `${word.start.toFixed(2)}s–${word.end.toFixed(2)}s (Click to seek, drag/Shift-click to select, Del to cut, double-click to edit typo)`
         }
         onMouseDown={(e) => {
+          if (e.button !== 0) return;
           if (e.altKey && isCut) {
             e.preventDefault();
             onKeepWords([word]);
@@ -405,6 +430,12 @@ export const TranscriptWorkspace = forwardRef<TranscriptWorkspaceHandle, Transcr
         }}
         onMouseEnter={() => handleWordMouseEnter(word)}
         onDoubleClick={(e) => handleWordDoubleClick(e, word)}
+        onContextMenu={(e) => {
+          if (!onWordContextMenu) return;
+          e.preventDefault();
+          e.stopPropagation();
+          onWordContextMenu({ x: e.clientX, y: e.clientY, word });
+        }}
       >
         {display}
       </span>
@@ -427,6 +458,19 @@ export const TranscriptWorkspace = forwardRef<TranscriptWorkspaceHandle, Transcr
             onClick={(e) => {
               e.stopPropagation();
               onToggleGap(item.start, item.end, item.isCut);
+            }}
+            onContextMenu={(e) => {
+              if (!onGapContextMenu) return;
+              e.preventDefault();
+              e.stopPropagation();
+              onGapContextMenu({
+                x: e.clientX,
+                y: e.clientY,
+                start: item.start,
+                end: item.end,
+                duration: item.duration,
+                isCut: item.isCut,
+              });
             }}
           >
             {item.duration.toFixed(1)}s {item.isCut ? 'cut' : 'kept'}
@@ -504,7 +548,25 @@ export const TranscriptWorkspace = forwardRef<TranscriptWorkspaceHandle, Transcr
   );
 
   return (
-    <section className="transcript-pane">
+    <section
+      className="transcript-pane"
+      onContextMenu={(e) => {
+        if (!onTranscriptAreaContextMenu) return;
+        const targetEl = e.target as HTMLElement | null;
+        if (
+          targetEl &&
+          (targetEl.tagName === 'INPUT' ||
+            targetEl.tagName === 'TEXTAREA' ||
+            targetEl.tagName === 'SELECT' ||
+            targetEl.isContentEditable)
+        ) {
+          return;
+        }
+        e.preventDefault();
+        e.stopPropagation();
+        onTranscriptAreaContextMenu({ x: e.clientX, y: e.clientY });
+      }}
+    >
       {/* OpenRouter STT Model & Transcription Control Bar */}
       <div className="transcribe-bar">
         <div className="toolbar-group" style={{ flex: 1, minWidth: 260 }}>
@@ -788,6 +850,22 @@ export const TranscriptWorkspace = forwardRef<TranscriptWorkspaceHandle, Transcr
               >
                 <Check size={12} />
                 Keep Selected
+              </button>
+              <button
+                className="btn btn-sm"
+                onClick={() => onCopyWords(selectedWords)}
+                title="Copy selected transcript text to clipboard (Ctrl+C)"
+              >
+                <Copy size={12} />
+                Copy
+              </button>
+              <button
+                className="btn btn-primary btn-sm"
+                onClick={() => onExportWords(selectedWords)}
+                title="Export selected audio & transcript, respecting current cuts (Ctrl+Alt+E)"
+              >
+                <Download size={12} />
+                Export
               </button>
               <button
                 className="btn btn-ghost btn-icon btn-sm"

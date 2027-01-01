@@ -21,6 +21,9 @@ describe('shortcuts registry & smart playback math', () => {
     const showInFolder = filterShortcuts(KEYBOARD_SHORTCUTS, 'Ctrl+Shift+E');
     expect(showInFolder.some((s) => s.id === 'show-in-folder')).toBe(true);
     expect(filterShortcuts(KEYBOARD_SHORTCUTS, 'explorer').some((s) => s.id === 'show-in-folder')).toBe(true);
+
+    expect(filterShortcuts(KEYBOARD_SHORTCUTS, 'Ctrl+C').some((s) => s.id === 'copy-selection')).toBe(true);
+    expect(filterShortcuts(KEYBOARD_SHORTCUTS, 'Ctrl+Alt+E').some((s) => s.id === 'export-selection')).toBe(true);
   });
 
   it('jumps cleanly across kept segments in Preview Edited mode', () => {

@@ -3,7 +3,9 @@ import {
   Activity,
   Check,
   ChevronRight,
+  Download,
   FilePenLine,
+  FileText,
   FolderOpen,
   Pencil,
   Play,
@@ -22,6 +24,7 @@ export interface QueueContextMenuProps {
   y: number;
   items: BatchFileItem[];
   running: boolean;
+  transcriptsOnly?: boolean;
   presets: VadPreset[];
   transcribeEstCost: number | null;
   retranscribeEstCost: number | null;
@@ -29,6 +32,8 @@ export interface QueueContextMenuProps {
   onOpenEditor: (itemId: string) => void;
   onRenameItem: (item: BatchFileItem) => void;
   onRunSelected: (items: BatchFileItem[]) => void;
+  onExportSelected: (items: BatchFileItem[]) => void;
+  onExportTranscripts: (items: BatchFileItem[]) => void;
   onAnalyzeVadSelected: (items: BatchFileItem[]) => void;
   onTranscribeSelected: (items: BatchFileItem[]) => void;
   onRetranscribeSelected: (items: BatchFileItem[]) => void;
@@ -36,6 +41,7 @@ export interface QueueContextMenuProps {
   onOpenPhraseCut: (items: BatchFileItem[]) => void;
   onApplyVadPreset: (items: BatchFileItem[], preset: VadPreset) => void;
   onResetVadToBatch: (items: BatchFileItem[]) => void;
+  onClearManualOverrides: (items: BatchFileItem[]) => void;
   onResetStatusToQueued: (items: BatchFileItem[]) => void;
   onShowInExplorer: (filePath: string) => void;
   onRemoveItems: (items: BatchFileItem[]) => void;
@@ -46,6 +52,7 @@ export const QueueContextMenu: React.FC<QueueContextMenuProps> = ({
   y,
   items,
   running,
+  transcriptsOnly = false,
   presets,
   transcribeEstCost,
   retranscribeEstCost,
@@ -53,6 +60,8 @@ export const QueueContextMenu: React.FC<QueueContextMenuProps> = ({
   onOpenEditor,
   onRenameItem,
   onRunSelected,
+  onExportSelected,
+  onExportTranscripts,
   onAnalyzeVadSelected,
   onTranscribeSelected,
   onRetranscribeSelected,
@@ -60,6 +69,7 @@ export const QueueContextMenu: React.FC<QueueContextMenuProps> = ({
   onOpenPhraseCut,
   onApplyVadPreset,
   onResetVadToBatch,
+  onClearManualOverrides,
   onResetStatusToQueued,
   onShowInExplorer,
   onRemoveItems,
@@ -122,6 +132,8 @@ export const QueueContextMenu: React.FC<QueueContextMenuProps> = ({
   const transcribedCount = items.filter((i) => i.hasTranscript).length;
   const untranscribedCount = items.filter((i) => !i.hasTranscript).length;
   const customVadCount = items.filter((i) => i.hasCustomVad).length;
+  const itemsWithOverridesCount = items.filter((i) => i.manualOverrideCount > 0).length;
+  const totalOverridesCount = items.reduce((acc, i) => acc + i.manualOverrideCount, 0);
   const nonQueuedCount = items.filter((i) => i.status !== 'queued').length;
   const removableCount = items.filter((i) => i.status !== 'running').length;
 
@@ -183,11 +195,32 @@ export const QueueContextMenu: React.FC<QueueContextMenuProps> = ({
         <span className="ctx-item-label">
           {isRerun
             ? isSingle
-              ? 'Re-run File'
-              : `Re-run Selected (${count})`
+              ? transcriptsOnly
+                ? 'Re-export Transcript'
+                : 'Re-run File'
+              : transcriptsOnly
+                ? `Re-export Transcripts (${count})`
+                : `Re-run Selected (${count})`
             : isSingle
-              ? 'Run / Export File'
-              : `Run / Export Selected (${count})`}
+              ? transcriptsOnly
+                ? 'Run / Export Transcript'
+                : 'Run / Export File'
+              : transcriptsOnly
+                ? `Run / Export Transcripts (${count})`
+                : `Run / Export Selected (${count})`}
+        </span>
+      </button>
+
+      <button
+        type="button"
+        className="ctx-item"
+        role="menuitem"
+        disabled={running}
+        onClick={() => invoke(() => onExportSelected(items))}
+      >
+        <Download size={13} />
+        <span className="ctx-item-label">
+          Export Selected{countSuffix}…
         </span>
       </button>
 
@@ -253,6 +286,18 @@ export const QueueContextMenu: React.FC<QueueContextMenuProps> = ({
       {transcribedCount > 0 && (
         <>
           <div className="ctx-sep" />
+          <button
+            type="button"
+            className="ctx-item"
+            role="menuitem"
+            disabled={running}
+            onClick={() => invoke(() => onExportTranscripts(items))}
+          >
+            <FileText size={13} />
+            <span className="ctx-item-label">
+              Export Transcript{transcribedCount > 1 ? `s (${transcribedCount})` : ''}…
+            </span>
+          </button>
           <button
             type="button"
             className="ctx-item"
@@ -338,6 +383,24 @@ export const QueueContextMenu: React.FC<QueueContextMenuProps> = ({
           <RotateCcw size={13} />
           <span className="ctx-item-label">
             Reset Custom VAD to Batch{customVadCount > 1 ? ` (${customVadCount})` : ''}
+          </span>
+        </button>
+      )}
+
+      {itemsWithOverridesCount > 0 && (
+        <button
+          type="button"
+          className="ctx-item"
+          role="menuitem"
+          disabled={running}
+          onClick={() => invoke(() => onClearManualOverrides(items))}
+        >
+          <RotateCcw size={13} />
+          <span className="ctx-item-label">
+            Clear Manual Overrides
+            {isSingle
+              ? ` (${totalOverridesCount})`
+              : ` (${itemsWithOverridesCount})`}
           </span>
         </button>
       )}

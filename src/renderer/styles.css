@@ -2088,6 +2088,22 @@ body,
   color: #fff;
 }
 
+.mode-toggle-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.export-mode-pill {
+  display: flex;
+  width: 100%;
+}
+
+.export-mode-pill .mode-toggle-btn {
+  flex: 1;
+  text-align: center;
+  padding: 5px 10px;
+}
+
 .editor-split {
   flex: 1;
   min-height: 0;

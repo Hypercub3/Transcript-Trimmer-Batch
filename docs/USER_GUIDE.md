@@ -70,7 +70,7 @@ Add recordings to the queue using any of these methods:
 On import, files are automatically deduplicated and probed in parallel with `ffprobe` (or parsed for `.ttrim` metadata) so total audio duration and estimated OpenRouter transcription cost appear immediately in the top bar before you start processing.
 
 ### Selecting, Filtering, Sorting & Resizing the Queue Table
-- **Native Desktop Multi-Select & Context Menu:** Use `Click`, `Ctrl+Click`, `Shift+Click`, `Shift+↑/↓`, `Ctrl+A`, and `Delete` to select one or more queue rows. Right-click any selection to open the context menu (**Open in Editor**, **Run / Export**, **Analyze VAD Preview**, **Transcribe / Re-transcribe**, **Apply VAD Preset**, **Reset Custom VAD**, **Cut Filler Words**, **Find & Cut Phrase**, **Rename File**, **Reset Status**, **Show in Explorer**, and **Remove**).
+- **Native Desktop Multi-Select & Context Menu:** Use `Click`, `Ctrl+Click`, `Shift+Click`, `Shift+↑/↓`, `Ctrl+A`, and `Delete` to select one or more queue rows. Right-click any selection to open the context menu (**Open in Editor**, **Run / Export**, **Export Selected…**, **Analyze VAD Preview**, **Transcribe / Re-transcribe**, **Export Transcripts…**, **Apply VAD Preset**, **Reset Custom VAD**, **Clear Manual Overrides**, **Cut Filler Words**, **Find & Cut Phrase**, **Rename File**, **Reset Status**, **Show in Explorer**, and **Remove**).
 - **Filter Tabs & Unified Search:** Filter the queue by `All`, `Active` (queued/running), `Done` (done/skipped), or `Issues` (warning/failed/cancelled) with live counts, and search both **filenames/paths and transcript contents** in a single search box (surfacing highlighted transcript match snippets under matching rows). When a filter is active, **Prev / Next** inside the interactive editor steps through the filtered subset.
 - **Column Sorting:** Click **Source File**, **Duration**, **Stage / Progress**, or **Status** column headers to cycle **Ascending → Descending → Default Queue Order**. Filename sorting uses natural numeric ordering (`ep2.mp3` comes before `ep10.mp3`). Your sort order is remembered across restarts and also defines **Prev / Next** order inside the interactive editor.
 - **Column Resizing:** Drag any column header divider to resize columns independently (the default Duration column is widened so original-to-trimmed duration pairs fit cleanly). **Double-click** a divider to **auto-fit** that column to its content, or **`Shift` + Double-click** to reset all columns to defaults.
@@ -110,7 +110,7 @@ Silero VAD evaluates speech probability (`0–100%`) on every `32 ms` frame loca
 | **Podcast / Relaxed** | 45% / 30% | 900 ms | 220 ms | 200 / 250 ms | 250 ms | 20 ms | Off |
 | **Aggressive Noise Rejection** | 68% / 50% | 350 ms | 250 ms | 100 / 120 ms | 120 ms | 15 ms | Off |
 
-Expand **Fine-tune VAD Sliders** in the Batch sidebar to adjust all 8 thresholds, timings, and crossfade directly (sharing the exact same ranges and `%`/`ms` units as the Interactive Editor), and click **Save as Custom Preset** to store presets for reuse in both the GUI and headless CLI (`--vad-preset`).
+Expand **Fine-tune VAD Sliders** in the Batch sidebar to adjust all 8 thresholds, timings, and crossfade directly (sharing the exact same ranges and `%`/`ms` units as the Interactive Editor), and click the **Save** icon next to the Preset dropdown to save your current settings as a custom preset for reuse in both the GUI and headless CLI (`--vad-preset`).
 
 Enable **Also trim transcript word gaps** (requires OpenRouter transcription) to additionally trim pauses between consecutive transcribed words exceeding **Min Silence** — useful when steady background noise prevents acoustic VAD from dropping below threshold.
 
@@ -123,6 +123,7 @@ Check **Auto in Batch** in the **OpenRouter STT** panel to automatically transcr
 - **Preflight Cost Estimate:** The top bar continuously calculates `Est. OpenRouter: ~$X.XX` from untranscribed selected files and the chosen model's per-minute price (excluding already-cached transcripts, or displaying `100% Offline ($0.00)` when Auto in Batch is off).
 
 ### Output & Execution Settings
+- **Output Mode (`Audio + Transcripts` vs. `Transcripts Only`):** Switch to **Transcripts Only** to skip FFmpeg audio rendering completely and write only the selected transcript files (`.txt`, `.srt`, `.vtt`, `.json`) — with your choice of **Edited & Re-timed** (cut words removed, timestamps recalculated to trimmed audio) or **Original Timeline** (all words kept with typo fixes applied and original source timestamps preserved). You can also right-click any transcribed row(s) and choose **Export Transcripts…** to write transcripts immediately without re-running the full batch.
 - **Audio Format & Bitrate:** `MP3` (`libmp3lame`), `WAV` (`pcm_s16le` lossless), `M4A` (`aac` + `+faststart`), `FLAC` (lossless compressed), or `OGG` (`libvorbis`). Lossy bitrates: `96`, `128`, `192` *(default)*, `256`, or `320 kbps`.
 - **Loudness Normalization (EBU R128):** `Off`, `-16 LUFS` *(Podcasts — Recommended)*, `-14 LUFS` *(YouTube / Streaming)*, `-19 LUFS` *(Mono Speech)*, or `-23 LUFS` *(Broadcast)* with a `-1.5 dBTP` True Peak ceiling.
 - **Re-timed Transcripts:** Check any combination of **`TXT`**, **`SRT`**, **`VTT`**, and **`JSON`** (all cut words excluded, typo fixes applied, timestamps recalculated for trimmed duration and crossfade overlap).
@@ -165,12 +166,12 @@ Click any row in the queue to inspect it in the bottom **File Inspector** (click
 - **Back to Queue** returns to the batch table; **Prev / Next (`<` / `>`)** steps through the queue in your current sort order.
 - Click the **pen icon** next to the filename (or press `Shift+F2`, or `F2` with no word selected) to rename the file safely on disk via the wide Rename File modal while preserving all cached VAD, transcript, and playback state. Press `Ctrl+Shift+E` (or click the folder icon) to reveal the file in Windows Explorer.
 - Every edit automatically syncs back to the batch queue (`350 ms` debounce + immediate flush on navigation), marks the file **Edited**, and queues it for your next **Run Batch** export (undoing or resetting back to baseline clears the **Edited** badge automatically).
-- You can also click **Save `.ttrim` (`Ctrl+S`)** or **Export (`Ctrl+E`)** directly from the editor top bar for immediate single-file output. Single-file export remembers your format/bitrate/LUFS settings and includes a **Close dialog automatically when export finishes** toggle (on by default; uncheck to keep the dialog open with exported file paths and **Show in Explorer**).
+- You can also click **Save `.ttrim` (`Ctrl+S`)** or **Export (`Ctrl+E`)** directly from the editor top bar for immediate single-file output. In the Export dialog, toggle between **Audio + Transcripts** and **Transcripts Only** (supporting both **Edited & Re-timed** and **Original Timeline** timestamps without running FFmpeg). Single-file export remembers your preferences and includes a **Close dialog automatically when export finishes** toggle (on by default; uncheck to keep the dialog open with exported file paths and **Show in Explorer**).
 
 ### Interactive Waveform & Playback
 - **Visual Legend:** Green bars & boundary handles = kept segments; rose/red shading = cuts; blue curve (toggleable via `V`) = Silero VAD probability; dashed green/amber lines = Start/End thresholds.
 - **Drag Cut Edges:** Hover any green segment edge (`↔`) and drag left/right with millisecond precision (live delta tooltip). Expanding creates a `keep` override; shrinking creates a `cut` override.
-- **Select a Custom Range:** Hold **`Shift` + Drag** on the waveform, then click **Cut Range** (`Delete`) or **Keep Range** (`R`).
+- **Select a Custom Range:** Hold **`Shift` + Drag** on the waveform, then click **Cut Range** (`Delete`), **Keep Range** (`R`), **Copy Range** (`Ctrl+C`), or **Export Range** (`Ctrl+Alt+E`, respecting current cuts inside the range).
 - **Zoom & Pan:** Scroll mouse wheel over the waveform (up to `80x`), use `+` / `-` / `0`, or drag the minimap bar below the waveform.
 - **Preview Edited vs. Play Original (`P`):** *Preview Edited* skips seamlessly over every cut region at 60 fps so you hear the exact final edit. Includes dual **Orig / Trim** timecodes, speed control (`0.5x`–`2.5x`), volume, and mute.
 
@@ -179,13 +180,15 @@ Click any row in the queue to inspect it in the bottom **File Inspector** (click
   - **Inline / Markup (`Ctrl+1`):** Struck-through cut words in place + clickable silence chips (`1.8s cut` / `0.5s kept`).
   - **Clean Edited (`Ctrl+2`):** Surviving edited text, with a **Show cuts / Hide cuts (`D`)** toggle in the header.
   - **Side-by-Side (`Ctrl+3`):** Full Original Transcript on the left vs. Trimmed Result on the right.
-- **Cut, Restore & Fix Typos:**
+- **Cut, Restore, Copy, Export & Fix Typos:**
   - Click any word to seek; drag or `Shift+Click` to select a range; press `Delete`/`Backspace` to cut (adjacent selected words within `350 ms` group into one clean cut).
   - Press `R` or **`Alt+Click`** any cut word to restore it. Click any pause chip to toggle Cut/Kept.
+  - Click **Copy** (`Ctrl+C`) to copy the selected transcript text to the clipboard, or click **Export** (`Ctrl+Alt+E`) to export just the selected span's audio and re-timed transcripts (respecting current cuts).
   - **Double-click** (or press `F2` on a selected word) to fix spelling inline (`Enter` save, `Esc` cancel) without affecting audio timing.
   - **Search & Bulk Cut (`Ctrl+F`):** Highlight every occurrence of a word or phrase and click **Cut Matches (N)**.
   - **Filler Words Drawer (`F`):** Customize per-file filler words, toggle **Highlight**, and click **Cut All Fillers (N)**.
   - **Undo / Redo (`Ctrl+Z` / `Ctrl+Y`):** Up to **60** edit snapshots per editing session.
+  - **Context-Aware Right-Click Menu:** Right-click any transcript word (or multi-word selection), pause chip, waveform segment/cut/range, or editor workspace to access contextual actions (**Play from Here**, **Cut / Restore**, **Clear Manual Overrides** scoped to selected text, **Edit Word Spelling**, **Revert Typo**, **Add to Filler Words**, **Cut All Filler Words**, **Select All Words / Select Entire Timeline (`Ctrl+A`)**, **Copy Word / Segment / Edited Transcript / Original (Uncut) Transcript (`Ctrl+C`)**, **Set Range Start / Set Range End**, **Zoom to Selection / Segment**, **Export Selection / Export File / Export Transcripts Only**, **Cut All Occurrences**, **Toggle VAD Curve / Zoom**, **Undo/Redo**, and file actions). Native right-click stays active inside text inputs.
 
 ---
 
@@ -263,7 +266,9 @@ Run headless jobs from PowerShell or Windows Task Scheduler with no GUI window �
 | `--bitrate <kbps>` | `32` – `512` (default: `192`) | Lossy audio bitrate. |
 | `--crossfade <ms>` | `0` – `500` (default: preset value) | Splice crossfade duration in milliseconds. |
 | `--lufs <target>` | `-40` to `-5` (e.g., `-16`, `-14`, `-19`) | Enable EBU R128 loudness normalization at target LUFS. |
-| `--transcripts <list>` | Comma-separated `txt,srt,vtt,json` | Re-timed transcript formats to write (default: `txt,srt`). |
+| `--transcripts-only` / `--no-audio` | *(flag)* | Skip FFmpeg audio rendering and write only the selected transcript files. |
+| `--transcript-timing <mode>` | `retimed` \| `original` (default: `retimed`) | Timestamp/content mode for transcript-only exports (`retimed` = cuts removed & timestamps shifted; `original` = all words kept with original timestamps). |
+| `--transcripts <list>` | Comma-separated `txt,srt,vtt,json` | Transcript formats to write (default: `txt,srt`). |
 | `--save-ttrim` | *(flag)* | Also write a companion `.ttrim` project per file. |
 | `--pattern <tpl>` | `{name}_trimmed` | Output filename template (`{name}` = source base name). |
 | `--on-exists <policy>` | `skip` \| `overwrite` \| `suffix` | Collision policy (default: `skip`). |
@@ -341,6 +346,9 @@ Press **`?`** or **`Ctrl+/`** (or click the **Keyboard** icon) in either the Que
 | --- | --- |
 | `Delete` / `Backspace` | Cut selected transcript words or Shift-dragged waveform range |
 | `R` | Restore / Keep selected transcript words or waveform range |
+| `Ctrl+A` | Select all visible transcript words (or entire waveform timeline if untranscribed) |
+| `Ctrl+C` | Copy selected transcript words (or transcript text / time range in a waveform range) to clipboard |
+| `Ctrl+Alt+E` | Export selected transcript words or waveform range (respecting current cuts) |
 | `F2` | Edit typo inline on the currently selected word (or rename file if no word is selected) |
 | `Shift+F2` | Rename active file on disk (always opens Rename File modal in Editor) |
 | `Ctrl+Shift+E` | Show active file in Windows Explorer |
@@ -366,6 +374,7 @@ Press **`?`** or **`Ctrl+/`** (or click the **Keyboard** icon) in either the Que
 | **Waveform** | Drag green segment edge | Fine-tune cut boundary (millisecond precision) |
 | **Waveform** | `Shift` + Drag | Select custom time range to Cut or Keep |
 | **Waveform** | Mouse Wheel | Zoom in / out around cursor (up to 80x) |
+| **Waveform / Transcript / Editor** | Right-click | Open context-aware menu for the clicked word, pause chip, segment/range, or file |
 | **Minimap** | Click or Drag | Pan the zoomed waveform viewport |
 | **Transcript Word** | Click / Drag / `Shift`+Click | Seek or select contiguous range of words |
 | **Transcript Word** | `Alt` + Click *(cut word)* | Immediately restore (keep) that cut word |

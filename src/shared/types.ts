@@ -118,6 +118,10 @@ export interface TranscribeProgress {
 
 export type AudioExportFormat = 'wav' | 'mp3' | 'm4a' | 'flac' | 'ogg';
 
+export type TranscriptFormatKey = 'txt' | 'srt' | 'vtt' | 'json';
+
+export type TranscriptExportTiming = 'retimed' | 'original';
+
 export interface ExportTranscriptFormats {
   txt: boolean;
   srt: boolean;
@@ -133,6 +137,9 @@ export interface ExportOptions {
   normalizeLoudness: boolean;
   targetLufs?: number;
   exportTranscripts: ExportTranscriptFormats;
+  transcriptOnly?: boolean;
+  transcriptTiming?: TranscriptExportTiming;
+  selectionRange?: TimeInterval;
 }
 
 export interface SingleExportPreferences {
@@ -142,6 +149,8 @@ export interface SingleExportPreferences {
   normalizeLoudness: boolean;
   targetLufs: number;
   exportTranscripts: ExportTranscriptFormats;
+  transcriptOnly?: boolean;
+  transcriptTiming?: TranscriptExportTiming;
   autoCloseOnComplete?: boolean;
 }
 
@@ -151,7 +160,7 @@ export interface ExportProgress {
 }
 
 export interface ExportResult {
-  audioPath: string;
+  audioPath: string | null;
   transcriptPaths: string[];
   trimmedDuration: number;
 }
@@ -216,6 +225,8 @@ export interface BatchJobConfig {
   bitrateKbps: number;
   normalizeLoudness: boolean;
   targetLufs: number;
+  transcriptsOnly: boolean;
+  transcriptTiming: TranscriptExportTiming;
   exportTranscripts: ExportTranscriptFormats;
   alsoSaveTtrim: boolean;
   outputDir: string;
@@ -224,6 +235,25 @@ export interface BatchJobConfig {
   collisionPolicy: BatchCollisionPolicy;
   maxWorkers: number;
   maxRetries: number;
+}
+
+export interface BatchTranscriptExportOptions {
+  exportTranscripts: ExportTranscriptFormats;
+  transcriptTiming: TranscriptExportTiming;
+  outputDir: string;
+  namingPattern: string;
+  preserveSubfolders: boolean;
+  collisionPolicy: BatchCollisionPolicy;
+  batchVadConfig: VadConfig;
+}
+
+export interface BatchTranscriptExportResult {
+  filesExported: number;
+  filesSkipped: number;
+  filesMissingTranscript: number;
+  filesEmptySpeech: number;
+  writtenPaths: string[];
+  snapshot: BatchRunnerSnapshot;
 }
 
 export interface TimelinePreviewData {
@@ -611,6 +641,8 @@ export const DEFAULT_BATCH_CONFIG: BatchJobConfig = {
   bitrateKbps: 192,
   normalizeLoudness: false,
   targetLufs: -16,
+  transcriptsOnly: false,
+  transcriptTiming: 'retimed',
   exportTranscripts: {
     txt: true,
     srt: true,
